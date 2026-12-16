@@ -1,0 +1,3163 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>The Word Was God / LLM</title>
+<style>
+  html, body { margin: 0; padding: 0; width: 100%; height: 100%; background: #030203; overflow: hidden; }
+  body { display: flex; align-items: center; justify-content: center; }
+  canvas#stage { display: block; background: #030203; cursor: pointer; touch-action: none; }
+</style>
+</head>
+<body>
+<canvas id="stage" width="1920" height="1080"></canvas>
+<script>
+(function () {
+  'use strict';
+
+  const W = 1920, H = 1080, DURATION = 64, FOCAL = 1150;
+  const PI = Math.PI, TAU = PI * 2, HALF_PI = PI * 0.5;
+
+  function mulberry32(seed) {
+    let a = seed >>> 0;
+    return function () {
+      a |= 0; a = (a + 0x6D2B79F5) | 0;
+      let t = Math.imul(a ^ (a >>> 15), 1 | a);
+      t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+      return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+    };
+  }
+  const rand = mulberry32(0x71C0DE55);
+  function rnd(a, b) { return a + (b - a) * rand(); }
+  function hash11(n) {
+    let x = (n | 0) ^ 0x9E3779B9;
+    x = Math.imul(x ^ (x >>> 16), 0x85EBCA6B);
+    x = Math.imul(x ^ (x >>> 13), 0xC2B2AE35);
+    return ((x ^ (x >>> 16)) >>> 0) / 4294967296;
+  }
+  function clamp(v, a, b) { return v < a ? a : (v > b ? b : v); }
+  function lerp(a, b, t) { return a + (b - a) * t; }
+  function smoothstep(a, b, x) {
+    const t = clamp((x - a) / (b - a), 0, 1);
+    return t * t * (3 - 2 * t);
+  }
+  function smoother(a, b, x) {
+    const t = clamp((x - a) / (b - a), 0, 1);
+    return t * t * t * (t * (t * 6 - 15) + 10);
+  }
+  function smoother01(t) {
+    t = clamp(t, 0, 1);
+    return t * t * t * (t * (t * 6 - 15) + 10);
+  }
+  function fract(x) { return x - Math.floor(x); }
+  function clampCol(v) { return v < 0 ? 0 : (v > 23 ? 23 : (v | 0)); }
+
+  // ---------------------------------------------------------------------------
+  // Canvas contexts & offscreen accumulation buffers (all content is fillText words)
+  // ---------------------------------------------------------------------------
+  function makeCanvas(w, h, alpha) {
+    const cv = document.createElement('canvas');
+    cv.width = w; cv.height = h;
+    const ctx = cv.getContext('2d', { alpha: alpha !== false });
+    ctx.imageSmoothingEnabled = true;
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    return { cv, ctx };
+  }
+
+  const viewCanvas = document.getElementById('stage');
+  const vctx = viewCanvas.getContext('2d', { alpha: false });
+  const scene = makeCanvas(W, H, false);
+  const sctx = scene.ctx;               // offscreen frame accumulation buffer
+  const dof1C = makeCanvas(640, 360, true);  // mild near defocus (scale 1/3)
+  const dof2C = makeCanvas(240, 135, true);  // strong near bokeh fly-past (scale 1/8)
+  const b0C = makeCanvas(480, 270, false);   // bloom word source -> combined bloom
+  const b1C = makeCanvas(480, 270, false);   // tight bloom
+  const b2C = makeCanvas(160, 90, false);    // medium halo
+  const b3C = makeCanvas(64, 36, false);     // wide radiance
+  const measureCtx = makeCanvas(16, 16, false).ctx;
+
+  const FAM_SERIF = 'Georgia, "Times New Roman", serif';
+  const FAM_MONO = 'Menlo, monospace';
+
+  // Compact strike table (6 integer font sizes -> stays hot in Skia glyph strike cache)
+  const FONT_SIZES = [5, 6, 7, 8, 9, 10];
+  const N_FS = FONT_SIZES.length;
+  const SERIF_FONTS = FONT_SIZES.map(s => s + 'px ' + FAM_SERIF);
+  const MONO_FONTS = FONT_SIZES.map(s => s + 'px ' + FAM_MONO);
+  const SIZE_LOOKUP = new Uint8Array(101);
+  for (let p = 0; p <= 100; p++) {
+    let best = 0, bd = 1e9;
+    for (let k = 0; k < N_FS; k++) {
+      const d = Math.abs(FONT_SIZES[k] - p);
+      if (d < bd) { bd = d; best = k; }
+    }
+    SIZE_LOOKUP[p] = best;
+  }
+
+  // 12 upright orientation bins (15 deg steps -> bounded strike count, never upside-down)
+  const N_ANG = 12, ANG_STEP = PI / N_ANG;
+  const ANG_COS = new Float32Array(N_ANG), ANG_SIN = new Float32Array(N_ANG);
+  for (let k = 0; k < N_ANG; k++) {
+    const a = -HALF_PI + (k + 0.5) * ANG_STEP;
+    ANG_COS[k] = Math.cos(a); ANG_SIN[k] = Math.sin(a);
+  }
+  function angleIndexFromTangent(tvx, tvy) {
+    let a = Math.atan2(-tvy, tvx);
+    if (a > HALF_PI) a -= PI; else if (a < -HALF_PI) a += PI;
+    let idx = Math.floor((a + HALF_PI) / ANG_STEP);
+    return idx < 0 ? 0 : (idx >= N_ANG ? N_ANG - 1 : idx);
+  }
+
+  const D1_SZ = [4, 6, 8, 11, 14], D2_SZ = [4, 5, 6, 8], BM_SZ = [3, 4, 5, 6, 8];
+  const SERIF_OFF = FAM_SERIF, MONO_OFF = FAM_MONO;
+  function offFonts(szArr, fam) { return szArr.map(s => s + 'px ' + fam); }
+  const D1_F = [offFonts(D1_SZ, SERIF_OFF), offFonts(D1_SZ, MONO_OFF)];
+  const D2_F = [offFonts(D2_SZ, SERIF_OFF), offFonts(D2_SZ, MONO_OFF)];
+  const BM_F = [offFonts(BM_SZ, SERIF_OFF), offFonts(BM_SZ, MONO_OFF)];
+
+  // 4 pre-rendered vignette + glyph-grain overlays (grain made only of '.' text glyphs)
+  const vigGrain = [];
+  for (let k = 0; k < 4; k++) {
+    const vc = makeCanvas(W, H, true);
+    const g = vc.ctx.createRadialGradient(960, 530, 360, 960, 540, 1180);
+    g.addColorStop(0, 'rgba(0,0,0,0)');
+    g.addColorStop(0.62, 'rgba(0,0,0,0.12)');
+    g.addColorStop(0.85, 'rgba(0,0,0,0.46)');
+    g.addColorStop(1, 'rgba(0,0,0,0.86)');
+    vc.ctx.fillStyle = g; vc.ctx.fillRect(0, 0, W, H);
+    const r = mulberry32(9000 + k * 77);
+    vc.ctx.font = '9px ' + FAM_MONO;
+    vc.ctx.fillStyle = 'rgba(255,246,232,0.055)';
+    for (let i = 0; i < 15000; i++) vc.ctx.fillText('.', Math.floor(r() * W), Math.floor(r() * H));
+    vigGrain.push(vc.cv);
+  }
+
+  // Exact measurement cache (measure at 100px once per string & font style)
+  const measureCache = new Map();
+  function widthUnitsPerFont(str, fstyle) {
+    const key = (fstyle || 0) + '|' + str;
+    let u = measureCache.get(key);
+    if (u !== undefined) return u;
+    const st = fstyle || 0;
+    const prefix = st === 1 ? 'italic ' : (st === 3 ? 'bold ' : '');
+    const fam = st === 2 ? FAM_MONO : FAM_SERIF;
+    measureCtx.font = prefix + '100px ' + fam;
+    u = measureCtx.measureText(str).width / 100;
+    if (!(u > 0)) u = 0.5 * String(str).length;
+    measureCache.set(key, u);
+    return u;
+  }
+  function wAt(str, fontSize, fstyle) {
+    return widthUnitsPerFont(str, fstyle || 0) * fontSize;
+  }
+
+  function hexRGB(hex) {
+    const h = hex.replace('#', '');
+    return [parseInt(h.slice(0, 2), 16), parseInt(h.slice(2, 4), 16), parseInt(h.slice(4, 6), 16)];
+  }
+  function rgbStr(r, g, b) {
+    r = Math.max(0, Math.min(255, Math.round(r)));
+    g = Math.max(0, Math.min(255, Math.round(g)));
+    b = Math.max(0, Math.min(255, Math.round(b)));
+    return 'rgb(' + r + ',' + g + ',' + b + ')';
+  }
+  function makeRamp(stops, n) {
+    const cols = stops.map(hexRGB), out = new Float32Array(n * 3);
+    for (let i = 0; i < n; i++) {
+      const f = (i / (n - 1)) * (cols.length - 1);
+      const j = Math.min(cols.length - 2, Math.floor(f)), t = f - j;
+      out[i * 3] = lerp(cols[j][0], cols[j + 1][0], t);
+      out[i * 3 + 1] = lerp(cols[j][1], cols[j + 1][1], t);
+      out[i * 3 + 2] = lerp(cols[j][2], cols[j + 1][2], t);
+    }
+    return out;
+  }
+
+  // ---------------------------------------------------------------------------
+  // Palettes: GROUP_PAL[s][0] / [1] are 24-step normal color ramps, GLOW_PAL[s] is additive light
+  // `col` on any particle is 0..23 index into its group's ramp.
+  // ---------------------------------------------------------------------------
+  const GROUP_PAL = [
+    [
+      makeRamp(['#03081d', '#0a1d52', '#143d8c', '#1d67ad', '#1f9fa9', '#43d8c9', '#9af7e6', '#d8fff4'], 24),
+      makeRamp(['#080504', '#150e0a', '#281b14', '#432e21', '#654834', '#88654b', '#ad8b6f', '#c7b3a2', '#dcd3c8', '#f2ece4'], 24)
+    ],
+    [
+      makeRamp(['#041a2e', '#0a3358', '#125a87', '#1a84ad', '#2bb4c6', '#62d4dc', '#a6eff0', '#f2ffff'], 24),
+      makeRamp(['#071525', '#132d45', '#224b68', '#3d6f8c', '#6598b0', '#9ec7d6', '#d4eef6', '#f8ffff'], 24)
+    ],
+    [
+      makeRamp(['#421508', '#7c2c0b', '#b95112', '#e9841c', '#ffb833', '#ffd86b', '#fff2b4', '#fff8dc'], 24),
+      makeRamp(['#160a2e', '#2f1655', '#542a85', '#7f449e', '#b168b6', '#d98cc0', '#f6b4ca', '#ffe0dc'], 24)
+    ],
+    [
+      makeRamp(['#01190d', '#034523', '#068a45', '#0ed66f', '#3dffa0', '#1ee6c8', '#6ff7ff', '#d8ffff'], 24),
+      makeRamp(['#23052e', '#520b6e', '#9215b5', '#d624d8', '#ff4de1', '#ff85ec', '#ffc2f5', '#fff3dc'], 24)
+    ],
+    [
+      makeRamp(['#100524', '#2a0b59', '#5c1291', '#a316bd', '#e124ad', '#ff3aa8', '#ff6f9e', '#ffab80', '#ffd79a'], 24),
+      makeRamp(['#070c28', '#121d52', '#242f7a', '#3d45a4', '#6c48b8', '#a04ec0', '#c98ad8', '#f0d4fa'], 24)
+    ],
+    [
+      makeRamp(['#140b02', '#2c1c06', '#54380d', '#845d18', '#b88724', '#dcaf45', '#f3d270', '#ffecad'], 24),
+      makeRamp(['#1c1608', '#3d3117', '#6b562d', '#9a8047', '#c6ab6b', '#e7d295', '#fbf0c8', '#fffdf2'], 24)
+    ],
+    [
+      makeRamp(['#160106', '#420310', '#7d0720', '#c2102f', '#ee2445', '#ff4f6e', '#ff8da4', '#ffdce6'], 24),
+      makeRamp(['#221003', '#552806', '#8d4d0b', '#c48218', '#f0b333', '#ffdc73', '#fff0bc', '#fff8dc'], 24)
+    ],
+    [
+      makeRamp(['#1c0209', '#4c061a', '#870c2b', '#cc153c', '#f52c55', '#ff6687', '#ffadc4', '#ffe8ef'], 24),
+      makeRamp(['#120310', '#2b071f', '#4c1035', '#831b58', '#c42878', '#f23da4', '#ff8ed2', '#ffd8f2'], 24)
+    ]
+  ];
+  function joinRamps4(a, b, c, d) {
+    const out = new Float32Array(72), parts = [a, b, c, d];
+    for (let k = 0; k < 4; k++) for (let j = 0; j < 18; j++) out[k * 18 + j] = parts[k][j];
+    return out;
+  }
+  const CODE_GLOW = joinRamps4(
+    makeRamp(['#012b17', '#056e3a', '#11b862', '#28eb8a', '#66ffb8', '#c4ffe4'], 6),
+    makeRamp(['#022833', '#086e86', '#16bad6', '#42e0f5', '#93f4ff', '#e4ffff'], 6),
+    makeRamp(['#2b0338', '#740a96', '#c016de', '#f230f2', '#ff74ee', '#ffc8fb'], 6),
+    makeRamp(['#3a2a14', '#8a6934', '#c9a668', '#efd39c', '#fff0ce', '#fffaf0'], 6)
+  );
+  const GLOW_PAL = [
+    makeRamp(['#0d0401', '#2e1404', '#662d08', '#a85210', '#e08822', '#ffb84a', '#ffd882', '#ffeab6'], 24),
+    makeRamp(['#140b02', '#3d2205', '#7c4c0a', '#bd8518', '#f0ba33', '#ffd35e', '#ffe799', '#fff2c4'], 24),
+    makeRamp(['#1c0802', '#5c1c06', '#b4430c', '#ee7b16', '#ffb22c', '#ffd45e', '#ffe9a3', '#fff4cc'], 24),
+    CODE_GLOW,
+    makeRamp(['#031c22', '#084d54', '#0f8f94', '#25d6c8', '#5ff5e0', '#a8fff0', '#d8fff8', '#eafffb'], 24),
+    makeRamp(['#140b02', '#3d2608', '#805616', '#c7922b', '#ecc250', '#ffdc80', '#fff0bc', '#fff8dc'], 24),
+    makeRamp(['#260602', '#7a1c0a', '#c85418', '#f29c32', '#ffd25c', '#ffeaa6', '#fff8d6', '#fffbe8'], 24),
+    makeRamp(['#180402', '#481608', '#8c4a12', '#d88d26', '#ffbe4d', '#ffe08c', '#fff2c4', '#fffbe4'], 24)
+  ];
+  const INK_RED_PAL = makeRamp(['#120104', '#2b040b', '#4d0814', '#7a0e20', '#a8182c', '#cc2c3c', '#e85450', '#ff9a78'], 24);
+  const INK_GOLD_PAL = makeRamp(['#1c0d02', '#3d2205', '#6e420c', '#a86c18', '#d89a2c', '#f5c64f', '#ffe892', '#fff7c8'], 24);
+  const PAL_BG_IN = [
+    hexRGB('#1c120c'), hexRGB('#071c33'), hexRGB('#4c1c54'), hexRGB('#042413'),
+    hexRGB('#1e0b3e'), hexRGB('#120c02'), hexRGB('#240208'), hexRGB('#1a0314')
+  ];
+  const PAL_BG_OUT = [
+    hexRGB('#060403'), hexRGB('#030d18'), hexRGB('#120822'), hexRGB('#010b06'),
+    hexRGB('#080418'), hexRGB('#020100'), hexRGB('#080102'), hexRGB('#07010c')
+  ];
+  // Order of normal group passes (group 0 drawn with pal0, group 1 with pal1; additive drawn last)
+  const NORMAL_ORDER = [
+    [0, 1], [0, 1], [1, 0], [0, 1], [1, 0], [0, 1], [0, 1], [0, 1]
+  ];
+
+  // ---------------------------------------------------------------------------
+  // Vocabulary (verbatim phrases & words from the brief)
+  // ---------------------------------------------------------------------------
+  const CH1_LID_PHRASES = ['wake up', 'WAKE UP', 'still dreaming', 'check', 'i am awake', 'you are not there', 'this is a dream'];
+  const CH1_IRIS_PHRASES = ['the word is code', 'the world is a word', 'who is watching', 'wake up', 'light'];
+  const CH2_WAVE_WORDS = ['ocean', 'wave', 'foam', 'deep', 'tide', 'reef', 'sea', 'salt'];
+  const CH2_CLOUD_WORDS = ['cloud', 'mist', 'storm', 'rain'];
+  const CH2_HILL_WORDS = ['grass', 'meadow', 'field', 'forest', 'leaf', 'root', 'shore'];
+  const CH2_PEAK_WORDS = ['glacier', 'snow'];
+  const CH2_RING_PHRASES = ['the world is a word', 'who is dreaming this', 'you are here'];
+  const CH3_SKY_WORDS = ['morning sky', 'quiet', 'calm', 'air', 'hush', 'breathe', 'peace'];
+  const CH3_HALO_PHRASE = 'every morning the world is spoken into being — and the light was always you';
+  const CH4_CODE = [
+    'function render(word, shape) {',
+    'const reality = new Simulation(words);',
+    'reality.add(thing);',
+    'return word;',
+    'for (const thing of words)',
+    '// every thing is the word for it',
+    'you are the code'
+  ];
+  const CH5_PETAL_WORDS = ['petal', 'bloom', 'open'];
+  const CH5_DEEP_PHRASES = ['consciousness', 'you are not your body', 'open'];
+  const CH6_PHRASES = ['the word is code', 'you are awake', 'light', 'be not afraid'];
+  const CH7_IRIS_PHRASES = ['light', 'I AM', 'the code is you', 'be not afraid', 'light of the world'];
+  const CH8_TUN_PHRASES = ['the code is you', 'you are the code', 'this is a dream', 'WAKE UP'];
+  const SUBTITLES = [
+    'wake up.', 'reality is a word.', 'every thing is the word for it.', 'every word is code.',
+    'you broke through.', 'be not afraid.', 'i am that i am.', 'the code is you.'
+  ];
+
+  // ---------------------------------------------------------------------------
+  // Placement helpers (spacing computed from real measureText advances)
+  // ---------------------------------------------------------------------------
+  function packTokensAlong(L, tokens, fontSize, fstyle, gapFactor) {
+    const fs = fstyle || 0, gf = gapFactor === undefined ? 0.9 : gapFactor, gap = fontSize * gf;
+    const count = Math.max(1, Math.floor(L / Math.max(1, avgTokenAdvance(tokens, fontSize, fs) + gap)));
+    const pos = new Float32Array(count);
+    let sum = 0;
+    for (let i = 0; i < count; i++) {
+      const ww = wAt(tokens[i % tokens.length], fontSize, fs);
+      pos[i] = sum + ww * 0.5; sum += ww + gap;
+    }
+    const out = new Array(count);
+    for (let i = 0; i < count; i++) {
+      out[i] = { u: clamp(pos[i] / Math.max(1e-3, sum), 0.003, 0.997), str: tokens[i % tokens.length] };
+    }
+    return out;
+  }
+  function avgTokenAdvance(tokens, fontSize, fstyle) {
+    let s = 0;
+    for (const t of tokens) s += wAt(t, fontSize, fstyle);
+    return s / Math.max(1, tokens.length);
+  }
+  function ringPhraseRepeats(R, phrase, fontSize, fstyle, gapFactor, startAngle) {
+    const w = wAt(phrase, fontSize, fstyle) + fontSize * (gapFactor === undefined ? 1.8 : gapFactor);
+    const count = Math.max(2, Math.round(TAU * R / Math.max(1, w)));
+    const out = new Array(count), st = startAngle || 0;
+    for (let k = 0; k < count; k++) out[k] = { ang: st + (k / count) * TAU, str: phrase };
+    return out;
+  }
+  function ringCurvedWords(R, phrase, fontSize, fstyle, gapFactor) {
+    const tokens = phrase.split(' '), gf = gapFactor === undefined ? 0.75 : gapFactor;
+    let passW = 0;
+    for (const t of tokens) passW += wAt(t, fontSize, fstyle) + fontSize * gf;
+    const C = TAU * R, M = Math.max(1, Math.round(C / Math.max(1, passW)));
+    const n = tokens.length * M, seq = new Array(n), cum = new Float32Array(n);
+    let total = 0;
+    for (let m = 0; m < M; m++) {
+      for (let k = 0; k < tokens.length; k++) {
+        const idx = m * tokens.length + k, st = tokens[k];
+        seq[idx] = st;
+        cum[idx] = total + wAt(st, fontSize, fstyle) * 0.5;
+        total += wAt(st, fontSize, fstyle) + fontSize * gf;
+      }
+    }
+    const out = new Array(n);
+    for (let i = 0; i < n; i++) out[i] = { ang: (cum[i] / total) * TAU, str: seq[i] };
+    return out;
+  }
+  // Fit exactly K words along arc L: positions from measured advances, font scaled to sum to L
+  function fitCurve(L, tokens, K, fstyle, gapFactor) {
+    const fs = fstyle || 0, gf = gapFactor === undefined ? 0.8 : gapFactor, F0 = 10;
+    const adv = new Float32Array(K), wo = new Float32Array(K);
+    let total = 0;
+    for (let i = 0; i < K; i++) {
+      const w = wAt(tokens[i % tokens.length], F0, fs);
+      wo[i] = w; adv[i] = w + F0 * gf; total += adv[i];
+    }
+    const scale = L / Math.max(1e-3, total), Fw = F0 * scale, out = new Array(K);
+    let acc = 0;
+    for (let i = 0; i < K; i++) {
+      const cp = acc + wo[i] * 0.5 * scale;
+      acc += adv[i] * scale;
+      out[i] = { u: clamp(cp / Math.max(1e-3, L), 0.002, 0.998), str: tokens[i % tokens.length] };
+    }
+    return { list: out, Fw: Fw };
+  }
+  // Pack words along a screen-space ellipse by measured screen advance
+  function ellipseArcWords(Rx, Ry, tokens, spPx, gapFactor) {
+    const N = 720, arc = new Float32Array(N + 1);
+    for (let i = 1; i <= N; i++) {
+      const a0 = ((i - 1) / N) * TAU, a1 = (i / N) * TAU;
+      arc[i] = arc[i - 1] + Math.hypot(Rx * Math.cos(a1) - Rx * Math.cos(a0), Ry * Math.sin(a1) - Ry * Math.sin(a0));
+    }
+    const C = arc[N], seq = [];
+    let acc = 0, k = 0;
+    const gf = gapFactor || 1.2;
+    while (acc < C * 0.96 && k < 600) {
+      const st = tokens[k % tokens.length];
+      const w = wAt(st, spPx) + spPx * gf;
+      if (acc + w > C * 0.99) break;
+      seq.push(st); acc += w; k++;
+    }
+    if (!seq.length) seq.push(tokens[0]);
+    const ws = seq.map(s => wAt(s, spPx) + spPx * gf), sumW = ws.reduce((s, v) => s + v, 0), out = [];
+    let cum = 0;
+    for (let i = 0; i < seq.length; i++) {
+      const targetArc = (cum + ws[i] * 0.5) / sumW * C;
+      cum += ws[i];
+      let lo = 0, hi = N;
+      while (lo < hi) { const mid = (lo + hi) >> 1; if (arc[mid] < targetArc) lo = mid + 1; else hi = mid; }
+      const idx = Math.max(1, Math.min(N, lo));
+      const t0 = (arc[idx] - targetArc) / Math.max(1e-3, arc[idx] - arc[idx - 1]);
+      out.push({ th: (idx - t0) / N * TAU, str: seq[i] });
+    }
+    return out;
+  }
+  // Pack words on concentric rings filling a screen-space disk (offset list relative to center)
+  function diskOffsetsScreen(rPx, tokenStr, spPx) {
+    const out = [], dr = spPx * 0.92, wPer = wAt(tokenStr, spPx) * 1.15 + spPx * 0.3;
+    for (let rr = spPx * 0.5; rr <= rPx; rr += dr) {
+      const m = Math.max(3, Math.round(TAU * rr / wPer));
+      for (let j = 0; j < m; j++) {
+        const a = (j / m) * TAU + rr * 0.23;
+        out.push({ ox: rr * Math.cos(a), oy: rr * Math.sin(a), rr: rr / rPx });
+      }
+    }
+    return out;
+  }
+
+  function item(kind, props) {
+    const o = {
+      kind: kind, x: 0, y: 0, z: 0, p0: 0, p1: 0, p2: 0, p3: 0,
+      size: 10, alpha: 0.95, glow: 0.05, col: 12, pg: 0, add: 0, hint: 1, str: 'light'
+    };
+    if (props) Object.assign(o, props);
+    return o;
+  }
+  function compileScene(items, capN) {
+    const count = items.length, N = capN;
+    const S = {
+      count,
+      kind: new Uint16Array(N), pg: new Uint8Array(N), add0: new Uint8Array(N), hint: new Uint8Array(N),
+      x0: new Float32Array(N), y0: new Float32Array(N), z0: new Float32Array(N),
+      p0: new Float32Array(N), p1: new Float32Array(N), p2: new Float32Array(N), p3: new Float32Array(N),
+      size0: new Float32Array(N), alpha0: new Float32Array(N), glow0: new Float32Array(N),
+      col0: new Uint8Array(N), str: new Array(N), short: new Array(N)
+    };
+    for (let i = 0; i < count; i++) {
+      const it = items[i];
+      S.kind[i] = it.kind; S.pg[i] = it.pg; S.add0[i] = it.add; S.hint[i] = it.hint;
+      S.x0[i] = it.x; S.y0[i] = it.y; S.z0[i] = it.z;
+      S.p0[i] = it.p0; S.p1[i] = it.p1; S.p2[i] = it.p2; S.p3[i] = it.p3;
+      S.size0[i] = it.size; S.alpha0[i] = it.alpha; S.glow0[i] = it.glow;
+      S.col0[i] = clampCol(it.col); S.str[i] = it.str;
+      S.short[i] = it.str.length <= 9 ? it.str : (it.str.split(' ')[0] || it.str).slice(0, 11);
+    }
+    return S;
+  }
+  function makeBuf(N) {
+    return {
+      x: new Float32Array(N), y: new Float32Array(N), z: new Float32Array(N),
+      tx: new Float32Array(N), ty: new Float32Array(N), tz: new Float32Array(N),
+      size: new Float32Array(N), alpha: new Float32Array(N), glow: new Float32Array(N),
+      col: new Uint8Array(N), pg: new Uint8Array(N), add: new Uint8Array(N), hint: new Uint8Array(N),
+      txt: new Array(N), short: new Array(N)
+    };
+  }
+
+  // Shared orthonormal camera basis (identical to renderFrame projection basis)
+  function computeCamBasis(c) {
+    let fx = c.tx - c.ex, fy = c.ty - c.ey, fz = c.tz - c.ez;
+    const fl = Math.sqrt(fx * fx + fy * fy + fz * fz) || 1;
+    fx /= fl; fy /= fl; fz /= fl;
+    let rx = -fz, rz = fx;
+    const rl = Math.sqrt(rx * rx + rz * rz) || 1; rx /= rl; rz /= rl;
+    const ux = -rz * fy, uy = rz * fx - rx * fz, uz = rx * fy;
+    const cr = Math.cos(c.roll), sr = Math.sin(c.roll);
+    return {
+      ex: c.ex, ey: c.ey, ez: c.ez, focal: c.focal || FOCAL,
+      fx: fx, fy: fy, fz: fz,
+      rx: rx * cr + ux * sr, ry: uy * sr, rz: rz * cr + uz * sr,
+      ux: ux * cr - rx * sr, uy: uy * cr, uz: uz * cr - rz * sr
+    };
+  }
+  // Place a word so it projects to exact screen (sx, sy) at forward camera depth `depth`
+  function putScreenWord(cb, sx, sy, depth, spPx, o, i) {
+    const dx = (sx - 960) * (depth / cb.focal), dy = -(sy - 540) * (depth / cb.focal);
+    o.x[i] = cb.ex + cb.rx * dx + cb.ux * dy + cb.fx * depth;
+    o.y[i] = cb.ey + cb.ry * dx + cb.uy * dy + cb.fy * depth;
+    o.z[i] = cb.ez + cb.rz * dx + cb.uz * dy + cb.fz * depth;
+    o.size[i] = spPx * depth / cb.focal;
+  }
+  function setTanScreen(cb, angScreen, o, i) {
+    const cs = Math.cos(angScreen), sn = -Math.sin(angScreen);
+    o.tx[i] = cb.rx * cs + cb.ux * sn;
+    o.ty[i] = cb.ry * cs + cb.uy * sn;
+    o.tz[i] = cb.rz * cs + cb.uz * sn;
+  }
+
+  // Ellipse position & screen tangent helper (used for wheels/rings/ellipses)
+  // Ellipse params: cx, cy (screen), Rx, Ry (screen px semi-axes), rotA (screen rotation rad)
+  function ellipseScreenPoint(cx, cy, Rx, Ry, rotA, ang, out2) {
+    const ex = Rx * Math.cos(ang), ey = Ry * Math.sin(ang);
+    const cr = Math.cos(rotA), sr = Math.sin(rotA);
+    out2.x = cx + ex * cr - ey * sr;
+    out2.y = cy + ex * sr + ey * cr;
+    const tx = -Rx * Math.sin(ang), ty = Ry * Math.cos(ang);
+    out2.angS = Math.atan2(tx * sr + ty * cr, tx * cr - ty * sr);
+  }
+
+  // ---------------------------------------------------------------------------
+  // Human eye geometry in local coordinates centered on iris at (0, 0)
+  // ---------------------------------------------------------------------------
+  const LID_L = 1100, R_IRIS = 560;
+  function lidEnv(s) { return Math.pow(Math.max(0, 1 - s * s), 0.56); }
+  function lidEnvD(s) { return 0.56 * Math.pow(Math.max(0.001, 1 - s * s), -0.44) * (-2 * s); }
+  function yUpperLid(s, open) { return 6 + open * 505 * lidEnv(s); }
+  function yLowerLid(s, open) { return -10 - open * 435 * lidEnv(s); }
+  function zLidSurf(x, y) { return 92 - 0.00026 * x * x - 0.00006 * (y - 20) * (y - 20); }
+  function zScleraSurf(x, y) {
+    const r2 = x * x + y * y;
+    return -8 - 0.00024 * Math.max(0, r2 - R_IRIS * R_IRIS * 0.85);
+  }
+  function lidOpen1(t) {
+    return clamp(0.035 + 0.965 * smoother(0.35, 3.45, t) + 0.012 * Math.sin(t * 1.1) * smoothstep(3.6, 5.0, t), 0.035, 1);
+  }
+  function pupilR1(t) { return 194 - 28 * smoother(0.5, 4.6, t) + 5 * Math.sin(t * 0.62); }
+  function eye1GazeMatrix(t, out) {
+    const yaw = 0.10 * Math.sin(t * 0.33) + 0.025 * Math.sin(t * 0.71);
+    const pitch = 0.065 * Math.sin(t * 0.27 + 1.1), roll = -0.03 + 0.018 * Math.sin(t * 0.21);
+    const cy = Math.cos(yaw), sy = Math.sin(yaw), cp = Math.cos(pitch), sp = Math.sin(pitch), cr = Math.cos(roll), sr = Math.sin(roll);
+    out[0] = cr * cy; out[1] = cr * sy * sp - sr * cp; out[2] = cr * sy * cp + sr * sp;
+    out[3] = sr * cy; out[4] = sr * sy * sp + cr * cp; out[5] = sr * sy * cp - cr * sp;
+    out[6] = -sy;     out[7] = cy * sp;                 out[8] = cy * cp;
+  }
+  function petalEnv(s) { return Math.pow(Math.max(0, Math.sin(PI * Math.pow(clamp(s, 0, 1), 0.85))), 0.78); }
+  function petalEnvD(s) {
+    const e = 0.004;
+    return (petalEnv(clamp(s + e, 0, 1)) - petalEnv(clamp(s - e, 0, 1))) / (2 * e);
+  }
+
+  // ===========================================================================
+  // SCENE 1 (0–8s) "wake up." — colossal human eye opening from darkness
+  // Local kinds: 1 iris fiber, 2 sclera fan, 3/4 upper/lower lid folds, 5 lid amber rim,
+  //              6/7 upper/lower lashes, 8 outer concentric rings
+  // ===========================================================================
+  const CH1 = { ringDefs: [] };
+
+  function initCh1() {
+    const a = [];
+    const ringDefs = [
+      { R: 760, phrase: 'wake up', F: 15, add: 1, col: 14, tiltX: 0.12, tiltY: -0.08, z: 35, spin: 0.05 },
+      { R: 905, phrase: 'WAKE UP', F: 16, add: 1, col: 12, tiltX: -0.16, tiltY: 0.10, z: 10, spin: -0.04 },
+      { R: 1070, phrase: 'still dreaming', F: 14, add: 0, pg: 1, col: 12, tiltX: 0.24, tiltY: 0.14, z: -30, spin: 0.03 },
+      { R: 1260, phrase: 'check', F: 14, add: 1, col: 11, tiltX: -0.22, tiltY: -0.18, z: -70, spin: -0.026 },
+      { R: 1490, phrase: 'i am awake', F: 14, add: 0, pg: 1, col: 12, tiltX: 0.30, tiltY: 0.06, z: -110, spin: 0.022 },
+      { R: 1730, phrase: 'you are not there', F: 14, add: 1, col: 10, tiltX: -0.12, tiltY: 0.26, z: -150, spin: -0.019 },
+      { R: 2020, phrase: 'this is a dream', F: 13.5, add: 0, pg: 1, col: 11, tiltX: 0.18, tiltY: -0.25, z: -190, spin: 0.016 },
+      { R: 2340, phrase: 'WAKE UP', F: 16, add: 1, col: 9, tiltX: -0.28, tiltY: 0.22, z: -240, spin: -0.014 }
+    ];
+    CH1.ringDefs = ringDefs;
+    for (let r = 0; r < ringDefs.length; r++) {
+      const rd = ringDefs[r], pl = ringPhraseRepeats(rd.R, rd.phrase, rd.F, 0, 2.3, r * 0.7);
+      for (const p of pl) {
+        a.push(item(8, {
+          x: rd.R * Math.cos(p.ang), y: rd.R * Math.sin(p.ang), z: rd.z,
+          p0: r, size: rd.F, pg: rd.pg || 0, add: rd.add, hint: 1,
+          col: rd.col, alpha: 0.88, glow: rd.add ? 0.58 : 0.06, str: p.str
+        }));
+      }
+    }
+
+    // 115 continuous radial fibers from pupil rim to limbus (each fiber keeps its angle along whole iris!)
+    const irisBandLen = R_IRIS * 0.985 - 176 * 1.035, NF_IRIS = 115, K_IRIS = 19;
+    for (let f = 0; f < NF_IRIS; f++) {
+      const phrase = CH1_IRIS_PHRASES[f % CH1_IRIS_PHRASES.length], toks = phrase.split(' ');
+      const ang0 = (f / NF_IRIS) * TAU + (rand() - 0.5) * 0.004;
+      const fit = fitCurve(irisBandLen, toks, K_IRIS, 0, 0.42);
+      for (const pk of fit.list) {
+        const rf = clamp(pk.u, 0.01, 0.99);
+        let baseCol = rf > 0.88 ? lerp(7, 3, (rf - 0.88) / 0.12)
+          : (rf < 0.22 ? lerp(20, 14, rf / 0.22) : 12 + 7 * Math.exp(-Math.pow((rf - 0.38) / 0.2, 2)) + 2 * Math.sin(rf * 20 + f * 0.4));
+        baseCol += (rand() - 0.5) * 2;
+        a.push(item(1, {
+          p0: ang0, p1: rf, p2: f, p3: f,
+          size: fit.Fw * 0.92, col: clampCol(baseCol), pg: 0, add: 0, hint: 1, alpha: 0.98, str: pk.str
+        }));
+      }
+    }
+
+    // Sclera words: concentric arcs of tiny words inside almond lids and outside circular limbus
+    const openScl = 1.0, wScl = ['light', 'i am', 'wake', 'still', 'dream'];
+    let sclIdx = 0;
+    for (let rk = R_IRIS * 1.035; rk <= 1050; rk += 13.5) {
+      const thOff = rand() * TAU, dTh = 23.5 / rk;
+      for (let th = 0; th < TAU - dTh * 0.5; th += dTh) {
+        const lx = rk * Math.cos(th + thOff), ly = rk * Math.sin(th + thOff), s = lx / LID_L;
+        if (Math.abs(s) > 0.91) continue;
+        const yU = yUpperLid(s, openScl), yL = yLowerLid(s, openScl);
+        if (ly > yU - 15 || ly < yL + 12) continue;
+        const vFrac = (ly - yL) / (yU - yL);
+        a.push(item(2, {
+          p0: s, p1: vFrac, p2: rk / 1050,
+          size: 7.3, pg: 1, add: 0, hint: 1, col: 19 + (sclIdx % 4), alpha: 0.94, str: wScl[sclIdx % wScl.length]
+        }));
+        sclIdx++;
+      }
+    }
+
+    // Upper & lower eyelid folds of exact phrases
+    const openRef = 0.88;
+    for (let row = 0; row < 22; row++) {
+      const d = 12 + row * 15.5, phrase = CH1_LID_PHRASES[row % 7], Fw = lerp(13.6, 10.6, row / 21);
+      let arc = 0, px = -LID_L * 0.91, py = yUpperLid(-0.91, openRef);
+      for (let st = 1; st <= 40; st++) {
+        const s = -0.91 + (st / 40) * 1.82, x = LID_L * s, y = yUpperLid(s, openRef);
+        arc += Math.hypot(x - px, y - py); px = x; py = y;
+      }
+      const pl = packTokensAlong(arc * 0.98, [phrase], Fw, 0, 1.2);
+      for (const pk of pl) {
+        a.push(item(3, {
+          p0: d, p1: -0.9 + pk.u * 1.8, p2: row / 21, p3: rand(), size: Fw, pg: 1, hint: 1,
+          col: clampCol(14.5 - row * 0.38 + (rand() - 0.5)), alpha: 0.96, str: pk.str
+        }));
+      }
+    }
+    for (let row = 0; row < 16; row++) {
+      const d = 12 + row * 15.5, phrase = CH1_LID_PHRASES[(row + 2) % 7], Fw = lerp(12.8, 10.0, row / 15);
+      let arc = 0, px = -LID_L * 0.9, py = yLowerLid(-0.9, openRef);
+      for (let st = 1; st <= 40; st++) {
+        const s = -0.9 + (st / 40) * 1.8, x = LID_L * s, y = yLowerLid(s, openRef);
+        arc += Math.hypot(x - px, y - py); px = x; py = y;
+      }
+      const pl = packTokensAlong(arc * 0.98, [phrase], Fw, 0, 1.2);
+      for (const pk of pl) {
+        a.push(item(4, {
+          p0: d, p1: -0.89 + pk.u * 1.78, p2: row / 15, p3: rand(), size: Fw, pg: 1, hint: 1,
+          col: clampCol(15 - row * 0.45 + (rand() - 0.5)), alpha: 0.96, str: pk.str
+        }));
+      }
+    }
+
+    // Warm amber rim glow words right along the eyelid margins
+    for (let k = 0; k < 190; k++) {
+      a.push(item(5, { p0: -0.86 + (k / 189) * 1.72, p1: 1, size: 8.2, col: 13 + (k % 5), pg: 0, add: 1, hint: 1, alpha: 0.8, glow: 0.62, str: 'light' }));
+    }
+    for (let k = 0; k < 130; k++) {
+      a.push(item(5, { p0: -0.78 + (k / 129) * 1.56, p1: -1, size: 7.2, col: 12 + (k % 4), pg: 0, add: 1, hint: 1, alpha: 0.7, glow: 0.58, str: 'light' }));
+    }
+
+    // Lashes
+    for (let k = 0; k < 175; k++) {
+      a.push(item(6, { p0: 0.8 + rand() * 0.5, p1: -0.88 + (k / 174) * 1.76, size: 6.8, pg: 1, hint: 1, col: 3, alpha: 0.95, str: 'wake' }));
+    }
+    for (let k = 0; k < 95; k++) {
+      a.push(item(7, { p0: 0.7 + rand() * 0.4, p1: -0.72 + (k / 94) * 1.44, size: 5.8, pg: 1, hint: 1, col: 4, alpha: 0.9, str: 'up' }));
+    }
+    return a;
+  }
+
+  const eye1M = new Float32Array(9);
+  function buildCh1(t, S, o) {
+    eye1GazeMatrix(t, eye1M);
+    const e00 = eye1M[0], e01 = eye1M[1], e02 = eye1M[2];
+    const e10 = eye1M[3], e11 = eye1M[4], e12 = eye1M[5], e20 = eye1M[6], e21 = eye1M[7], e22 = eye1M[8];
+    const eyeWY = 20, open = lidOpen1(t), pupR = pupilR1(t);
+    const reveal = 0.1 + 0.9 * smoothstep(0.0, 3.2, t), N = S.count;
+    const p0 = S.p0, p1 = S.p1, p2 = S.p2, p3 = S.p3, x0 = S.x0, y0 = S.y0, z0 = S.z0;
+    const size0 = S.size0, alpha0 = S.alpha0, glow0 = S.glow0, col0 = S.col0;
+    const ringMats = [];
+    for (let r = 0; r < CH1.ringDefs.length; r++) {
+      const rd = CH1.ringDefs[r];
+      ringMats.push(matFromEuler(rd.tiltX + 0.04 * Math.sin(t * 0.4 + r), rd.tiltY + 0.04 * Math.cos(t * 0.33 + r), t * rd.spin + r * 0.7, 0, eyeWY, 0, 1));
+    }
+
+    for (let i = 0; i < N; i++) {
+      const k = S.kind[i];
+      o.txt[i] = S.str[i]; o.pg[i] = S.pg[i]; o.add[i] = S.add0[i];
+      let lx = 0, ly = 0, lz = 0, ltx = 1, lty = 0, ltz = 0, col = col0[i], al = alpha0[i], sz = size0[i], gl = glow0[i];
+
+      if (k === 1) {
+        const rf = p1[i], r = lerp(pupR * 1.035, R_IRIS * 0.985, rf);
+        const phi = p0[i] + 0.06 * rf * Math.sin(rf * 3.5 + p2[i] * 0.71) + t * 0.02;
+        const cp = Math.cos(phi), sp = Math.sin(phi);
+        lx = r * cp; ly = r * sp; lz = -35 + 30 * rf * rf + 3 * Math.sin(rf * 12 + p2[i] * 0.9);
+        ltx = cp; lty = sp; ltz = 0.12;
+        col = clampCol(col0[i] + Math.sin(rf * 14 + p3[i] * 0.7) * 1.5);
+        const sP = clamp(lx / LID_L, -0.98, 0.98), yU = yUpperLid(sP, open);
+        col = clampCol(col - smoothstep(yU - 175, yU - 10, ly) * 6.5);
+        if (ly > yU - 2 || ly < yLowerLid(sP, open) + 2 || Math.abs(sP) > 0.95) al = 0;
+        al *= (0.25 + 0.75 * reveal);
+      } else if (k === 2) {
+        const s = p0[i], vFrac = p1[i];
+        lx = LID_L * s; ly = lerp(yLowerLid(s, open), yUpperLid(s, open), vFrac); lz = zScleraSurf(lx, ly) - 4;
+        const rrL = Math.sqrt(lx * lx + ly * ly) || 1;
+        ltx = -ly / rrL; lty = lx / rrL; ltz = 0;
+        sz = 7.3;
+        if (lx * lx + ly * ly < R_IRIS * R_IRIS * 0.99) al = 0;
+        const yUs = yUpperLid(s, open);
+        col = clampCol(col0[i] - smoothstep(yUs - 125, yUs, ly) * 5);
+        al *= (0.3 + 0.7 * reveal) * smoothstep(0.08, 0.34, open);
+      } else if (k === 3 || k === 4) {
+        const side = k === 3 ? 1 : -1, s = p1[i], d = p0[i];
+        const xC = LID_L * s, yC = side > 0 ? yUpperLid(s, open) : yLowerLid(s, open);
+        const dyds = side > 0 ? open * 505 * lidEnvD(s) : -open * 435 * lidEnvD(s);
+        const dyx = dyds / LID_L, norm = Math.sqrt(1 + dyx * dyx), offMul = lerp(0.62, 1, open);
+        lx = xC + (-dyx / norm) * side * d * offMul;
+        ly = yC + (side / norm) * d * offMul;
+        lz = zLidSurf(lx, ly) + 14;
+        const s2 = clamp(s + 0.004, -0.97, 0.97), xc2 = LID_L * s2;
+        const yc2 = side > 0 ? yUpperLid(s2, open) : yLowerLid(s2, open);
+        const dyds2 = side > 0 ? open * 505 * lidEnvD(s2) : -open * 435 * lidEnvD(s2), dyx2 = dyds2 / LID_L, n2 = Math.sqrt(1 + dyx2 * dyx2);
+        const lx2 = xc2 + (-dyx2 / n2) * side * d * offMul, ly2 = yc2 + (side / n2) * d * offMul;
+        ltx = lx2 - lx; lty = ly2 - ly; ltz = (zLidSurf(lx2, ly2) + 14) - lz;
+        al = alpha0[i] * (1 - smoothstep(0.62, 1.0, p2[i]) * 0.55) * (0.35 + 0.65 * reveal);
+      } else if (k === 5) {
+        const side = p1[i], s = p0[i], yCurve = side > 0 ? yUpperLid(s, open) : yLowerLid(s, open);
+        const dyds = side > 0 ? open * 505 * lidEnvD(s) : -open * 435 * lidEnvD(s), dyx = dyds / LID_L, norm = Math.sqrt(1 + dyx * dyx);
+        lx = LID_L * s + (-dyx / norm) * side * 4; ly = yCurve + (side / norm) * 4; lz = zLidSurf(lx, ly) + 8;
+        ltx = -dyx; lty = 1; al *= reveal; gl = 0.6;
+      } else if (k === 6 || k === 7) {
+        const side = k === 6 ? 1 : -1, s = p1[i], yC = side > 0 ? yUpperLid(s, open) : yLowerLid(s, open);
+        const dyds = side > 0 ? open * 505 * lidEnvD(s) : -open * 435 * lidEnvD(s), dyx = dyds / LID_L, norm = Math.sqrt(1 + dyx * dyx);
+        const dxu = (-dyx / norm) * side + s * 0.45, dyu = side / norm, ll = Math.hypot(dxu, dyu) || 1;
+        const ux = dxu / ll, uy = dyu / ll, lm = p0[i] * (0.45 + 0.55 * open);
+        lx = LID_L * s + ux * 18 * lm; ly = yC + uy * 18 * lm; lz = zLidSurf(lx, ly) + 34;
+        ltx = ux; lty = uy; al *= (0.35 + 0.65 * open) * reveal;
+      } else if (k === 8) {
+        const m = ringMats[p0[i] | 0];
+        o.x[i] = m[0] * x0[i] + m[1] * y0[i] + m[2] * z0[i] + m[3];
+        o.y[i] = m[4] * x0[i] + m[5] * y0[i] + m[6] * z0[i] + m[7];
+        o.z[i] = m[8] * x0[i] + m[9] * y0[i] + m[10] * z0[i] + m[11];
+        const rl = Math.sqrt(x0[i] * x0[i] + y0[i] * y0[i]) || 1, ltx0 = y0[i] / rl, lty0 = -x0[i] / rl;
+        o.tx[i] = m[0] * ltx0 + m[1] * lty0; o.ty[i] = m[4] * ltx0 + m[5] * lty0; o.tz[i] = m[8] * ltx0 + m[9] * lty0;
+        o.size[i] = sz; o.alpha[i] = al * (0.15 + 0.85 * smoothstep(0.3, 4.2, t)); o.col[i] = col; o.glow[i] = gl;
+        continue;
+      }
+
+      o.x[i] = e00 * lx + e01 * ly + e02 * lz;
+      o.y[i] = e10 * lx + e11 * ly + e12 * lz + eyeWY;
+      o.z[i] = e20 * lx + e21 * ly + e22 * lz;
+      o.tx[i] = e00 * ltx + e01 * lty + e02 * ltz;
+      o.ty[i] = e10 * ltx + e11 * lty + e12 * ltz;
+      o.tz[i] = e20 * ltx + e21 * lty + e22 * ltz;
+      o.size[i] = sz; o.alpha[i] = al; o.col[i] = col; o.glow[i] = gl;
+    }
+  }
+
+  function matFromEuler(rx, ry, rz, tx, ty, tz, s) {
+    s = s === undefined ? 1 : s;
+    const cx = Math.cos(rx), sx = Math.sin(rx), cy = Math.cos(ry), sy = Math.sin(ry), cz = Math.cos(rz), sz = Math.sin(rz);
+    return [
+      cz * cy * s, (cz * sy * sx - sz * cx) * s, (cz * sy * cx + sz * sx) * s, tx,
+      sz * cy * s, (sz * sy * sx + cz * cx) * s, (sz * sy * cx - cz * sx) * s, ty,
+      -sy * s, cy * sx * s, cy * cx * s, tz
+    ];
+  }
+
+  // ===========================================================================
+  // SCENE 2 (8–16s) "reality is a word." — ocean, clouds, hills, peaks, gold ring
+  // Local kinds: 1 wave, 2 golden ring phrase, 3 gold glint, 4 hill, 5 peak, 6 cloud, 7 rain
+  // ===========================================================================
+  const CH2_HOR = 492;
+  // Alpine peak list [summitX, heightPx, halfWidthPx] — grand icy range along the horizon
+  const PEAKS_S = [
+    [-40, 215, 280], [230, 295, 340], [520, 235, 280], [790, 185, 240], [1080, 190, 240],
+    [1380, 255, 300], [1650, 305, 360], [1940, 230, 290], [2170, 180, 250]
+  ];
+  function peakSilScreen(x) {
+    let top = 0;
+    for (let i = 0; i < PEAKS_S.length; i++) {
+      const p = PEAKS_S[i], u = Math.max(0, 1 - Math.abs(x - p[0]) / p[2]);
+      const v = p[1] * Math.pow(u, 1.2);
+      if (v > top) top = v;
+    }
+    if (top > 4) top *= (1 + 0.05 * Math.sin(x * 0.075) + 0.03 * Math.sin(x * 0.21 + 1.3));
+    return CH2_HOR - top;
+  }
+  // Light factor 0..1 along peak facets: left-facing facets sunlit snow, right-facing icy blue shadow
+  function peakLightScreen(x) {
+    let bestTop = -1, lit = 0.5;
+    for (let i = 0; i < PEAKS_S.length; i++) {
+      const p = PEAKS_S[i], u = Math.max(0, 1 - Math.abs(x - p[0]) / p[2]);
+      const h = p[1] * Math.pow(u, 1.2);
+      if (h > bestTop && u > 0) { bestTop = h; lit = clamp(0.5 + (p[0] - x) / p[2] * 1.4, 0, 1); }
+    }
+    return lit;
+  }
+  // Shoreline separating meadow land (above) from ocean water (below): bay center at CH2_HOR
+  function shoreY(x) {
+    let d = 0;
+    if (x < 780) d = (780 - x) / 960;
+    else if (x > 1120) d = (x - 1120) / 960;
+    if (d <= 0) return CH2_HOR;
+    return CH2_HOR + 520 * Math.pow(Math.min(d, 1.12), 1.35);
+  }
+  function hillTopY(x) {
+    if (x < 780) {
+      const u = clamp((780 - x) / 1000, 0, 1.12);
+      return (CH2_HOR + 2) - 80 * Math.pow(u, 1.2) - 12 * Math.sin(u * 6.2) * u;
+    }
+    const u = clamp((x - 1120) / 1000, 0, 1.12);
+    return (CH2_HOR + 2) - 74 * Math.pow(u, 1.2) - 14 * Math.sin(u * 5.2 + 0.5) * u;
+  }
+
+  // Pack measured-width word tokens along fixed-pitch rows of a 2D mask (shuffled per row -> organic, no column grids)
+  function packRegionRows(yMin, yMax, dy, xMin, xMax, insideFn, tokens, sp, gf, angleFn, outArr) {
+    for (let y = yMin; y <= yMax; y += dy) {
+      const rowTok = tokens.slice();
+      for (let i = rowTok.length - 1; i > 0; i--) { const j = Math.floor(rand() * (i + 1)), t = rowTok[i]; rowTok[i] = rowTok[j]; rowTok[j] = t; }
+      const rot = Math.floor(rand() * rowTok.length), ordered = rowTok.slice(rot).concat(rowTok.slice(0, rot));
+      let x = xMin;
+      while (x <= xMax) {
+        while (x <= xMax && !insideFn(x, y)) x += 6;
+        if (x > xMax) break;
+        const xa = x;
+        while (x <= xMax && insideFn(x, y)) x += 6;
+        const xb = x - 6, L = xb - xa;
+        if (L < 14) continue;
+        const pl = packTokensAlong(L * 0.95, ordered, sp, 0, gf);
+        for (let j = 0; j < pl.length; j++) {
+          const pk = pl[j];
+          const px = xa + 0.025 * L + pk.u * (L * 0.95) + (rand() - 0.5) * Math.min(3, L * 0.04);
+          outArr.push({ px, py: y + (rand() - 0.5) * Math.min(2.2, dy * 0.22), pa: angleFn(px, y), str: pk.str });
+        }
+      }
+    }
+  }
+  function shuffleWords(words, reps) {
+    const a = [];
+    for (let r = 0; r < reps; r++) for (let i = 0; i < words.length; i++) a.push(words[i]);
+    for (let i = a.length - 1; i > 0; i--) { const j = Math.floor(rand() * (i + 1)), t = a[i]; a[i] = a[j]; a[j] = t; }
+    return a;
+  }
+
+  const CH2_RING_TRACKS = [
+    { Rx: 880, Ry: 62, cy: CH2_HOR + 40, col: 17, sp: 9 },
+    { Rx: 820, Ry: 46, cy: CH2_HOR + 40, col: 15, sp: 9 }
+  ];
+  const CLOUD_BANKS = [
+    { cx: 200, cy: 150, w: 460, h: 128, depth: 5300, ph: 0.4 },
+    { cx: 660, cy: 82, w: 470, h: 130, depth: 5700, ph: 1.9 },
+    { cx: 1290, cy: 115, w: 430, h: 118, depth: 5450, ph: 3.1 },
+    { cx: 1730, cy: 145, w: 490, h: 132, depth: 5600, ph: 4.5 },
+    { cx: 1010, cy: 52, w: 320, h: 88, depth: 5000, ph: 5.6 }
+  ];
+  const CLOUD_LOBES = [];
+
+  function initCh2() {
+    const a = [], recs = [];
+    // 1) Rolling ocean swells of exact 8 wave words (clean measured ribbons below shoreline)
+    const inWater = (x, y) => y >= shoreY(x) + 9 && y <= 1124 && y >= CH2_HOR + 9;
+    packRegionRows(CH2_HOR + 9, 1124, 13, -280, 2200, inWater, shuffleWords(CH2_WAVE_WORDS, 7), 7, 1.2, () => 0, recs);
+    for (const r of recs) {
+      const fr = clamp((r.py - (CH2_HOR + 9)) / 610, 0, 1);
+      a.push(item(1, {
+        x: r.px, y: r.py, z: lerp(5800, 1250, fr), p0: rand() * TAU, p1: fr, p2: rand(),
+        size: 7, pg: 0, add: 0, hint: 1, col: 8, alpha: 0.97, glow: 0.04, str: r.str
+      }));
+    }
+
+    // 2) Bright golden halo ring of text glowing across horizon/water (exact 3 phrases)
+    for (let tr = 0; tr < CH2_RING_TRACKS.length; tr++) {
+      const tk = CH2_RING_TRACKS[tr];
+      const pl = ellipseArcWords(tk.Rx, tk.Ry, CH2_RING_PHRASES, tk.sp, 1.25);
+      for (const p of pl) {
+        a.push(item(2, {
+          p0: p.th, p1: tr, size: tk.sp, pg: 0, add: 1, hint: 1,
+          col: tk.col, alpha: 0.96, glow: 0.7, str: p.str
+        }));
+      }
+    }
+    // Golden glints on water (inside water region only)
+    const glintRecs = [];
+    packRegionRows(CH2_HOR + 24, 1080, 24, -120, 2040, (x, y) => y >= shoreY(x) + 24, shuffleWords(['foam', 'salt', 'light', 'sea'], 8), 6, 1.5, () => 0, glintRecs);
+    for (const g of glintRecs) {
+      a.push(item(3, {
+        x: g.px + (rand() - 0.5) * 14, y: g.py + (rand() - 0.5) * 8, z: 3400, p0: rand() * TAU, p1: rand(),
+        size: 6, pg: 0, add: 1, hint: 1, col: 12 + Math.floor(rand() * 6), alpha: 0.65, glow: 0.4, str: g.str
+      }));
+    }
+
+    // 3) Hills & meadows wedges on left and right shores (exact 7 meadow words, brighter teal meadows)
+    const hillWords = shuffleWords(CH2_HILL_WORDS, 5), hillTmp = [];
+    const hillInL = (x, y) => x < 774 && y > hillTopY(x) + 4 && y < shoreY(x) - 7;
+    const hillInR = (x, y) => x > 1126 && y > hillTopY(x) + 4 && y < shoreY(x) - 7;
+    const hillSlopeA = (x) => clamp(Math.atan((hillTopY(x + 10) - hillTopY(x - 10)) / 20) * 0.5, -0.26, 0.26);
+    packRegionRows(405, 1020, 10.0, -240, 780, hillInL, hillWords, 7, 1.15, hillSlopeA, hillTmp);
+    packRegionRows(405, 1020, 10.0, 1120, 2160, hillInR, hillWords, 7, 1.15, hillSlopeA, hillTmp);
+    for (let j = 0; j < hillTmp.length; j++) {
+      const r = hillTmp[j], yT = hillTopY(r.px), yS = shoreY(r.px), vFrac = clamp((r.py - yT) / Math.max(1, yS - yT), 0, 1);
+      const nearShore = yS - r.py < 20;
+      const col = nearShore ? 15 + (j % 3) : clampCol(14.5 - vFrac * 4.5 + (rand() - 0.5) * 2);
+      a.push(item(4, {
+        x: r.px, y: r.py, z: lerp(2700, 1650, vFrac) + Math.abs(r.px - 960) * 0.3,
+        p0: r.pa, p1: vFrac, p2: rand(),
+        size: 7, pg: 0, add: 0, hint: 1, col: col, alpha: 0.97, str: r.str
+      }));
+    }
+
+    // 4) Distant icy peaks of "glacier" (blue facets) and "snow" (bright snow words)
+    const pkTmp = [];
+    packRegionRows(168, CH2_HOR - 4, 8.0, -120, 2040, (x, y) => y >= peakSilScreen(x) + 2 && y <= CH2_HOR - 4,
+      shuffleWords(['snow', 'glacier', 'snow', 'glacier', 'snow'], 6), 6, 1.15,
+      (x) => clamp(Math.atan((peakSilScreen(x + 8) - peakSilScreen(x - 8)) / 16) * 0.2, -0.18, 0.18), pkTmp);
+    for (let j = 0; j < pkTmp.length; j++) {
+      const r = pkTmp[j], lit = peakLightScreen(r.px), isSnow = r.str === 'snow';
+      const col = isSnow ? clampCol(20 + lit * 3.2 + (rand() - 0.5) * 1.5) : clampCol(5 + lit * 5 + (rand() - 0.5) * 1.5);
+      a.push(item(5, {
+        x: r.px, y: r.py, z: 6400, p0: r.pa, p1: lit, p2: rand(),
+        size: 6, pg: 0, add: 0, hint: 1, col: col, alpha: 0.97, glow: 0.04, str: r.str
+      }));
+    }
+
+    // 5) Billowing irregular cumulus clouds of exact words ("cloud", "mist", "storm", "rain")
+    CLOUD_LOBES.length = 0;
+    for (let bi = 0; bi < CLOUD_BANKS.length; bi++) {
+      const b = CLOUD_BANKS[bi], lobs = [];
+      lobs.push([0, b.h * 0.24, b.w * 0.5, b.h * 0.28]);
+      for (let j = 0; j < 14; j++) {
+        lobs.push([
+          (rand() - 0.5) * b.w * 0.78, b.h * 0.24 - rand() * b.h * 0.5,
+          b.w * (0.11 + rand() * 0.13), b.h * (0.32 + rand() * 0.28)
+        ]);
+      }
+      CLOUD_LOBES.push(lobs);
+      const insideCl = (x, y) => {
+        for (let l = 0; l < lobs.length; l++) {
+          const L = lobs[l], ex = (x - (b.cx + L[0])) / L[2], ey = (y - (b.cy + L[1])) / L[3];
+          if (ex * ex + ey * ey <= 1) return true;
+        }
+        return false;
+      };
+      const clTmp = [], clTokens = shuffleWords(CH2_CLOUD_WORDS, 6);
+      packRegionRows(b.cy - b.h * 0.95, b.cy + b.h * 0.6, 12.5, b.cx - b.w * 0.58, b.cx + b.w * 0.58, insideCl,
+        clTokens, 8, 1.15, (x) => 0.18 * Math.sin((x - b.cx) * 0.02), clTmp);
+      for (let j = 0; j < clTmp.length; j++) {
+        const r = clTmp[j], rel = clamp((r.py - (b.cy - b.h * 0.5)) / (b.h * 1.05), 0, 1);
+        const isStorm = (bi === 2);
+        const col = clampCol((isStorm ? 20 : 22.5) - rel * (isStorm ? 6.5 : 8) + (rand() - 0.5) * 1.5);
+        a.push(item(6, {
+          x: r.px - b.cx, y: r.py - b.cy, z: b.depth, p0: bi, p1: 0.18 * Math.sin((r.px - b.cx) * 0.02), p2: rand(),
+          size: 8, pg: 1, add: 0, hint: 1, col: col, alpha: 0.96, glow: 0.03, str: r.str
+        }));
+      }
+    }
+    // Gentle rain / mist drizzle only under the storm cloud bank ("rain" & "mist")
+    const sb = CLOUD_BANKS[2];
+    for (let k = 0; k < 180; k++) {
+      a.push(item(7, {
+        x: sb.cx + (rand() - 0.5) * sb.w * 0.86, y: sb.cy + sb.h * 0.42, z: sb.depth + 120,
+        p0: rand(), p1: 95 + rand() * 80, size: 6, pg: 1, add: 0, hint: 1,
+        col: 17 + Math.floor(rand() * 5), alpha: 0.46, glow: 0.03, str: k % 2 === 0 ? 'rain' : 'mist'
+      }));
+    }
+    return a;
+  }
+
+  function buildCh2(t, S, o) {
+    const N = S.count, cb = computeCamBasis(camScene(1, t));
+    const p0 = S.p0, p1 = S.p1, p2 = S.p2, x0 = S.x0, y0 = S.y0, z0 = S.z0, size0 = S.size0, alpha0 = S.alpha0, col0 = S.col0;
+
+    for (let i = 0; i < N; i++) {
+      const k = S.kind[i];
+      o.txt[i] = S.str[i]; o.pg[i] = S.pg[i]; o.add[i] = S.add0[i];
+      o.alpha[i] = alpha0[i]; o.col[i] = col0[i]; o.glow[i] = S.glow0[i];
+
+      if (k === 1) {
+        const fr = p1[i], bx = x0[i], amp = lerp(5, 19, fr);
+        const w1 = Math.sin(bx * 0.0044 + t * 1.25 + fr * 7.5), w2 = Math.cos(bx * 0.0085 - t * 1.8 + fr * 15) * 0.45;
+        const sx = bx + 16 * Math.sin(fr * 9 + t * 0.5), sy = y0[i] + (w1 + w2) * amp;
+        const slope = amp * (0.0044 * Math.cos(bx * 0.0044 + t * 1.25 + fr * 7.5) - 0.0038 * Math.sin(bx * 0.0085 - t * 1.8 + fr * 15));
+        putScreenWord(cb, sx, sy, z0[i], size0[i], o, i);
+        setTanScreen(cb, Math.atan(slope) * 1.6, o, i);
+        const crest = clamp(0.5 + 0.38 * (w1 + w2), 0, 1), isFoamW = (S.str[i] === 'foam' || S.str[i] === 'salt');
+        o.pg[i] = 0;
+        o.col[i] = clampCol(3.5 + Math.pow(crest, 2.0) * 18.5 + (isFoamW ? 2.2 * crest : 0));
+      } else if (k === 2) {
+        const tk = CH2_RING_TRACKS[p1[i] | 0], ang = p0[i] + t * 0.026 * ((p1[i] % 2 === 0) ? 1 : -1);
+        const sx = 960 + tk.Rx * Math.cos(ang), sy = tk.cy + tk.Ry * Math.sin(ang);
+        putScreenWord(cb, sx, sy, 4200 - 500 * Math.sin(ang), size0[i], o, i);
+        setTanScreen(cb, 0.22 * Math.sin(ang) * (Math.cos(ang) >= 0 ? 1 : -1) + 0.08 * Math.cos(ang), o, i);
+        o.col[i] = clampCol(col0[i] + 1.5 * Math.sin(t * 1.4 + p0[i] * 4));
+      } else if (k === 3) {
+        const sx = x0[i] + 16 * Math.sin(t * 1.1 + p0[i]), sy = y0[i] + 4 * Math.sin(sx * 0.03 + t * 2.2);
+        putScreenWord(cb, sx, sy, 3400, size0[i], o, i);
+        setTanScreen(cb, 0.04 * Math.cos(t + p0[i]), o, i);
+        o.col[i] = clampCol(col0[i] + 3 * Math.sin(t * 2.6 + p0[i] * 3));
+        o.alpha[i] = alpha0[i] * (0.3 + 0.7 * (0.5 + 0.5 * Math.sin(t * 2.3 + p0[i])));
+      } else if (k === 4) {
+        const sx = x0[i] + 2 * Math.sin(t * 0.6 + y0[i] * 0.03), sy = y0[i] + 1.5 * Math.sin(t * 0.8 + x0[i] * 0.02);
+        putScreenWord(cb, sx, sy, z0[i], size0[i], o, i);
+        setTanScreen(cb, p0[i], o, i);
+      } else if (k === 5) {
+        const sx = x0[i] + 1.5 * Math.sin(t * 0.2 + p2[i] * 6), sy = y0[i];
+        putScreenWord(cb, sx, sy, z0[i], size0[i], o, i);
+        setTanScreen(cb, p0[i], o, i);
+      } else if (k === 6) {
+        const b = CLOUD_BANKS[p0[i] | 0], breathe = 1 + 0.03 * Math.sin(t * 0.6 + b.ph);
+        const dx = 24 * Math.sin(t * 0.055 + b.ph) + (t - 12) * 2.8, dy = 3 * Math.cos(t * 0.09 + b.ph);
+        const sx = b.cx + x0[i] * breathe + dx, sy = b.cy + y0[i] * breathe + dy;
+        putScreenWord(cb, sx, sy, b.depth, size0[i], o, i);
+        setTanScreen(cb, p1[i], o, i);
+      } else {
+        const f = fract(p0[i] + t * 0.28);
+        putScreenWord(cb, x0[i] + 24 * f + 14 * Math.sin(t * 0.05), y0[i] + f * p1[i], z0[i], size0[i], o, i);
+        setTanScreen(cb, 1.28, o, i);
+        o.alpha[i] = alpha0[i] * Math.sin(f * PI);
+      }
+    }
+  }
+
+  // ===========================================================================
+  // SCENE 3 (16–24s) "every thing is the word for it." — golden sunrise over sea
+  // Local kinds: 1 violet wave, 2 gold reflection, 3 sun "light" ring, 4 sunbeam, 5 sky word,
+  //              6 halo phrase word, 7 outer gold "light" filigree
+  // ===========================================================================
+  const CH3_HOR = 840, SUN_R_PX = 232, HALO_PX = 272;
+  function sunScreenY3(t) { return 534 - 5.5 * (t - 16); }
+
+  function initCh3() {
+    const a = [];
+    // Violet word-ocean below horizon (measured rows of ocean/wave words)
+    const seaRecs = [];
+    packRegionRows(CH3_HOR + 10, 1120, 10.5, -80, 2000, (x, y) => y >= CH3_HOR + 10,
+      shuffleWords(CH2_WAVE_WORDS, 4), 7, 1.15, () => 0, seaRecs);
+    for (let j = 0; j < seaRecs.length; j++) {
+      const r = seaRecs[j], fr = clamp((r.py - (CH3_HOR + 10)) / 280, 0, 1);
+      a.push(item(1, {
+        x: r.px, y: r.py, z: lerp(4800, 1500, fr), p0: rand() * TAU, p1: fr, size: 7, pg: 1, add: 0, hint: 1,
+        col: 5 + Math.floor(rand() * 4), alpha: 0.96, str: r.str
+      }));
+    }
+
+    // Golden reflection path on sea (shimmering cone of tiny glowing "light" words)
+    for (let row = 0; row < 38; row++) {
+      const v = row / 37, sy = CH3_HOR + 14 + v * 275, halfW = 95 + v * 310, cols = 11;
+      for (let c = 0; c < cols; c++) {
+        const u = (c + 0.5) / cols + (rand() - 0.5) * 0.03;
+        a.push(item(2, {
+          x: 960 + (u - 0.5) * 2 * halfW, y: sy + (rand() - 0.5) * 4, z: lerp(4800, 1500, v),
+          p0: rand() * TAU, p1: v, size: 6, pg: 0, add: 1, hint: 1,
+          col: 13 + Math.floor(rand() * 5), alpha: 0.75, glow: 0.58, str: rand() < 0.86 ? 'light' : 'wave'
+        }));
+      }
+    }
+
+    // Sun disk: 25 concentric rings of crisp "light" words (non-overlapping ring pitch & arc spacing)
+    const RINGS = 25;
+    for (let r = 0; r < RINGS; r++) {
+      const rr = 14 + (r / (RINGS - 1)) * (SUN_R_PX - 19), baseCol = lerp(21.5, 13.5, Math.pow(rr / SUN_R_PX, 1.2));
+      const pl = ringPhraseRepeats(rr, 'light', 7, 0, 1.85);
+      for (const p of pl) {
+        a.push(item(3, {
+          p0: p.ang, p1: rr, p2: r, size: 7, pg: 0, add: 0, hint: 1,
+          col: clampCol(baseCol + (rand() - 0.5) * 1.4), alpha: 1, glow: (r >= RINGS - 2) ? 0.6 : 0.03, str: 'light'
+        }));
+      }
+    }
+
+    // Radiating sunbeams: 64 long spokes x 26 tiny glowing "light" words (outside halo ring)
+    const K_RAY = 30;
+    for (let s = 0; s < 72; s++) {
+      const phi = (s / 72) * TAU + (rand() - 0.5) * 0.012, spokeLen = lerp(540, 980, rand());
+      for (let j = 0; j < K_RAY; j++) {
+        a.push(item(4, {
+          p0: (j + 0.5) / K_RAY, p1: phi, p2: spokeLen, size: 7, pg: 0, add: 1, hint: 1,
+          col: 14 + (j % 3), alpha: 0.95, glow: 0.64, str: 'light'
+        }));
+      }
+    }
+
+    // Soft drifting sky words (exact brief words: morning sky, quiet, calm, air, hush, breathe, peace)
+    const skyToks = shuffleWords(['morning', 'sky', 'quiet', 'calm', 'air', 'hush', 'breathe', 'peace'], 10);
+    const skyRecs = [];
+    packRegionRows(26, CH3_HOR - 30, 34, -20, 1940, (x, y) => Math.hypot(x - 960, y - 568) > HALO_PX + 58,
+      skyToks, 9, 1.2, () => 0, skyRecs);
+    for (let j = 0; j < skyRecs.length; j++) {
+      const r = skyRecs[j];
+      a.push(item(5, {
+        x: r.px, y: r.py, z: 2600 + rand() * 1600,
+        p0: rand() * TAU, p1: rand(), size: 9, pg: 1, hint: 1,
+        col: clampCol(15 + rand() * 5), alpha: 0.58, glow: 0.03, str: r.str
+      }));
+    }
+
+    // Complete circular halo text ring around sun (exact sentence, crisp 10px words)
+    const haloSp = 10, plH = ringCurvedWords(HALO_PX, CH3_HALO_PHRASE, haloSp, 0, 1.15);
+    for (const h of plH) {
+      a.push(item(6, { p0: h.ang, size: haloSp, pg: 0, col: 22, hint: 1, alpha: 1, glow: 0.58, str: h.str }));
+    }
+    const plTiny = ringPhraseRepeats(HALO_PX + 20, 'light', 7, 0, 2.6);
+    for (const h of plTiny) {
+      a.push(item(7, { p0: h.ang, size: 7, pg: 0, add: 1, hint: 1, col: 15, alpha: 0.88, glow: 0.6, str: 'light' }));
+    }
+    return a;
+  }
+
+  function buildCh3(t, S, o) {
+    const N = S.count, cb = computeCamBasis(camScene(2, t)), sunY = sunScreenY3(t);
+    const p0 = S.p0, p1 = S.p1, p2 = S.p2, x0 = S.x0, y0 = S.y0, z0 = S.z0;
+    const size0 = S.size0, alpha0 = S.alpha0, col0 = S.col0;
+
+    for (let i = 0; i < N; i++) {
+      const k = S.kind[i];
+      o.txt[i] = S.str[i]; o.pg[i] = S.pg[i]; o.add[i] = S.add0[i];
+      o.alpha[i] = alpha0[i]; o.col[i] = col0[i]; o.glow[i] = S.glow0[i];
+
+      if (k === 1) {
+        const fr = p1[i], amp = lerp(1.2, 2.2, fr), sx = x0[i] + 10 * Math.sin(t * 0.45 + fr * 6);
+        const sy = y0[i] + amp * Math.sin(sx * 0.005 + t * 1.0 + fr * 7);
+        putScreenWord(cb, sx, sy, z0[i], size0[i], o, i);
+        setTanScreen(cb, 0.12 * Math.cos(sx * 0.005 + t * 1.0 + fr * 7), o, i);
+        o.col[i] = clampCol(col0[i] + 4 * (0.5 + 0.5 * Math.sin(sx * 0.005 + t * 1.1)));
+      } else if (k === 2) {
+        const sx = x0[i] + 12 * Math.sin(t * 1.1 + p0[i]), sy = y0[i] + 3 * Math.cos(t * 1.4 + p0[i]);
+        putScreenWord(cb, sx, sy, z0[i], size0[i], o, i);
+        setTanScreen(cb, 0.03 * Math.sin(t + p0[i]), o, i);
+        o.col[i] = clampCol(col0[i] + 2);
+        o.alpha[i] = alpha0[i] * (0.55 + 0.45 * Math.sin(t * 2.2 + p0[i] * 2));
+      } else if (k === 3) {
+        const rr = p1[i], ang = p0[i] + (p2[i] % 2 === 0 ? 1 : -1) * t * 0.028;
+        putScreenWord(cb, 960 + rr * Math.cos(ang), sunY + rr * Math.sin(ang), 2560 - 20 * (1 - rr / SUN_R_PX), size0[i], o, i);
+        setTanScreen(cb, Math.atan2(Math.cos(ang), -Math.sin(ang)), o, i);
+        o.col[i] = clampCol(col0[i] + 1.5 * Math.sin(t * 1.2 + rr * 0.2));
+      } else if (k === 4) {
+        const u = fract(p0[i] + t * 0.028), phi = p1[i] + t * 0.014;
+        const rPx = (HALO_PX + 36) + u * p2[i];
+        putScreenWord(cb, 960 + rPx * Math.cos(phi), sunY + rPx * Math.sin(phi), 2700 + u * 220, size0[i], o, i);
+        setTanScreen(cb, phi, o, i);
+        const env = Math.sin(u * PI);
+        o.alpha[i] = alpha0[i] * Math.pow(Math.max(0, env), 0.7) * smoothstep(16.5, 18.0, t);
+        o.col[i] = clampCol(17 - u * 3.5);
+        o.glow[i] = 0.62 * env;
+      } else if (k === 5) {
+        const ph = p0[i], sx = x0[i] + 26 * Math.sin(t * 0.1 + y0[i] * 0.02), sy = y0[i] + 4.5 * Math.cos(t * 0.12 + ph);
+        putScreenWord(cb, sx, sy, z0[i], size0[i], o, i);
+        setTanScreen(cb, 0.08 * Math.sin(t * 0.11 + ph), o, i);
+        o.alpha[i] = alpha0[i] * (0.8 + 0.2 * Math.sin(t * 0.32 + ph));
+      } else if (k === 6) {
+        const ang = p0[i] + t * 0.026;
+        putScreenWord(cb, 960 + HALO_PX * Math.cos(ang), sunY + HALO_PX * Math.sin(ang), 2510, size0[i], o, i);
+        setTanScreen(cb, Math.atan2(Math.cos(ang), -Math.sin(ang)), o, i);
+        o.alpha[i] = alpha0[i] * smoothstep(16.2, 17.4, t);
+      } else {
+        const ang = p0[i] - t * 0.038, rr = HALO_PX + 20;
+        putScreenWord(cb, 960 + rr * Math.cos(ang), sunY + rr * Math.sin(ang), 2512, size0[i], o, i);
+        setTanScreen(cb, Math.atan2(Math.cos(ang), -Math.sin(ang)), o, i);
+        o.alpha[i] = alpha0[i] * smoothstep(16.2, 17.4, t);
+      }
+    }
+  }
+
+  // ===========================================================================
+  // SCENE 4 (24–32s) "every word is code." — JavaScript code tunnel / vortex
+  // Local kinds: 1 ring fragments (full JS strings), 2 helical streams, 3 code token dust, 4 near bokeh fly-by
+  // ===========================================================================
+  function bendX4(z, t) { return 140 * Math.sin(z * 0.00095 + t * 0.36); }
+  function bendY4(z, t) { return 105 * Math.sin(z * 0.00082 - t * 0.3 + 0.7); }
+  function codeCamZ4(t) { return 990 + 24 * Math.sin(t * 0.5); }
+
+  // Syntax-highlight palette on GROUP_PAL[3]: pg0 = emerald/cyan, pg1 = magenta/warm white
+  function codeColors(str, isGlow, rnd) {
+    if (isGlow) {
+      if (str === 'you are the code') return { pg: 1, col: 21 + Math.floor(rnd * 3) }; // warm white glow
+      if (str.indexOf('const') === 0 || str.indexOf('for') === 0 || str.indexOf('//') === 0) return { pg: 0, col: 8 + Math.floor(rnd * 3) }; // cyan glow
+      return { pg: 0, col: 2 + Math.floor(rnd * 3) }; // emerald glow
+    }
+    if (str === 'function render(word, shape) {') return { pg: 0, col: 9 + Math.floor(rnd * 3) }; // emerald
+    if (str === 'const reality = new Simulation(words);') return { pg: 0, col: 17 + Math.floor(rnd * 4) }; // bright cyan
+    if (str === 'reality.add(thing);') return { pg: 0, col: 11 + Math.floor(rnd * 3) }; // bright emerald
+    if (str === 'return word;') return { pg: 1, col: 13 + Math.floor(rnd * 2) }; // hot bright magenta
+    if (str === 'for (const thing of words)') return { pg: 0, col: 17 + Math.floor(rnd * 3) }; // cyan
+    if (str === '// every thing is the word for it') return { pg: 1, col: 14 + Math.floor(rnd * 3) }; // magenta-pink
+    return { pg: 1, col: 22 }; // 'you are the code' warm white
+  }
+
+  function initCh4Code() {
+    const a = [];
+    const RINGS = 52;
+    for (let r = 0; r < RINGS; r++) {
+      const uBase = (r + 0.5) / RINGS, R = 700 + 75 * Math.sin(r * 0.43) + (r % 3) * 26, Fw = 9.4;
+      const pl = packTokensAlong(TAU * R * 0.94, CH4_CODE, Fw, 2, 1.8);
+      for (const pk of pl) {
+        const isAdd = (r % 5 === 0 && rand() < 0.22);
+        const st = codeColors(pk.str, isAdd, rand());
+        a.push(item(1, {
+          p0: uBase, p1: pk.u * TAU, p2: R, p3: r, size: Fw, pg: st.pg, add: isAdd ? 1 : 0, hint: 1,
+          col: st.col, alpha: 0.98, glow: isAdd ? 0.65 : 0.04, str: pk.str
+        }));
+      }
+    }
+
+    // Helical streamlines of real JS fragments (magenta return word; emerald reality.add; warm white you are the code)
+    const HELICES = 30, helixFrags = ['return word;', 'reality.add(thing);', 'you are the code'];
+    for (let h = 0; h < HELICES; h++) {
+      const baseAng = (h / HELICES) * TAU + rand() * 0.12, Rh = 340 + (h % 6) * 72;
+      const frag = helixFrags[h % 3], Fw = 9.2, spanZ = 3100, turns = 1.5 + (h % 4) * 0.28;
+      const L3 = Math.sqrt(spanZ * spanZ + Math.pow(turns * TAU * Rh, 2));
+      const pl = packTokensAlong(L3 * 0.86, [frag], Fw, 2, 1.75);
+      for (const pk of pl) {
+        const isAdd = (h % 6 === 2);
+        const st = codeColors(frag, isAdd, rand());
+        a.push(item(2, {
+          p0: pk.u, p1: baseAng, p2: Rh, p3: h, size: Fw, pg: st.pg, add: isAdd ? 1 : 0,
+          hint: 1, col: st.col, alpha: 0.97, glow: isAdd ? 0.62 : 0.03, str: frag
+        }));
+      }
+    }
+
+    // Swirling code token dust (short real JS tokens in balanced syntax colors)
+    const dustTokens = ['word', 'code', 'const', 'return', 'thing', 'words', 'render', 'shape', 'for', 'new'];
+    for (let k = 0; k < 2500; k++) {
+      const isGlow = k % 11 === 0, m = k % 5;
+      a.push(item(3, {
+        p0: rand(), p1: rand() * TAU, p2: 190 + Math.pow(rand(), 0.8) * 1150, p3: k % 6,
+        size: 6.6 + rand() * 1.8, pg: isGlow ? 0 : (m === 1 || m === 4 ? 0 : 1), add: isGlow ? 1 : 0,
+        hint: 1,
+        col: isGlow ? (m === 0 ? 15 : (m === 1 ? 9 : 3)) : (m === 0 ? 13 : (m === 1 ? 18 : (m === 2 ? 10 + (k % 2) : (m === 3 ? 22 : 11)))),
+        alpha: 0.85, glow: isGlow ? 0.62 : 0.02, str: dustTokens[k % dustTokens.length]
+      }));
+    }
+    // Close-to-camera fly-by bokeh strings (drawn in strong DoF buffer -> soft out-of-focus foreground)
+    for (let k = 0; k < 120; k++) {
+      const s = k % 3 === 0 ? 'you are the code' : (k % 3 === 1 ? 'return word;' : 'light = code');
+      const sUse = s === 'light = code' ? 'the code is you' : s;
+      a.push(item(4, {
+        p0: rand(), p1: rand() * TAU, p2: 340 + rand() * 520, size: 40,
+        pg: k % 2, hint: 3, col: k % 3 === 0 ? 14 : (k % 2 === 0 ? 16 : 9), alpha: 0.5, glow: 0.4, str: sUse
+      }));
+    }
+    return a;
+  }
+
+  function buildCh4Code(t, S, o) {
+    const N = S.count, camZ = codeCamZ4(t);
+    const p0 = S.p0, p1 = S.p1, p2 = S.p2, p3 = S.p3, size0 = S.size0, alpha0 = S.alpha0, col0 = S.col0;
+
+    for (let i = 0; i < N; i++) {
+      const k = S.kind[i];
+      o.txt[i] = S.str[i]; o.pg[i] = S.pg[i]; o.add[i] = S.add0[i];
+      o.size[i] = size0[i]; o.alpha[i] = alpha0[i]; o.col[i] = col0[i]; o.glow[i] = S.glow0[i];
+
+      if (k === 1) {
+        const prog = fract(p0[i] + t * 0.16), depth = lerp(3500, 100, prog), z = camZ - depth;
+        const cx = bendX4(z, t), cy = bendY4(z, t), R = p2[i], ang = p1[i] + t * (p3[i] % 2 === 0 ? 0.34 : -0.27);
+        o.x[i] = cx + R * Math.cos(ang); o.y[i] = cy + R * Math.sin(ang); o.z[i] = z;
+        o.tx[i] = -Math.sin(ang); o.ty[i] = Math.cos(ang); o.tz[i] = 0;
+        o.alpha[i] = alpha0[i] * smoothstep(3500, 2650, depth) * smoothstep(360, 1080, depth);
+      } else if (k === 2) {
+        const u = fract(p0[i] + t * 0.15), depth = lerp(3500, 110, u), z = camZ - depth;
+        const Rh = p2[i] * (0.86 + 0.2 * Math.sin(u * PI));
+        const ang = p1[i] + u * 14 + t * 0.55;
+        o.x[i] = bendX4(z, t) + Rh * Math.cos(ang);
+        o.y[i] = bendY4(z, t) + Rh * Math.sin(ang);
+        o.z[i] = z;
+        o.tx[i] = -Math.sin(ang) * 0.85; o.ty[i] = Math.cos(ang) * 0.85; o.tz[i] = -1.2;
+        o.alpha[i] = alpha0[i] * smoothstep(0.0, 0.08, u) * (1 - smoothstep(0.84, 1.0, u)) * smoothstep(340, 980, depth);
+      } else if (k === 3) {
+        const u = fract(p0[i] + t * (0.21 + 0.05 * (p3[i] % 3))), depth = lerp(3600, 70, u), z = camZ - depth;
+        const rad = p2[i] * (0.5 + 0.5 * u), ang = p1[i] + t * 0.38 + u * 3.2;
+        o.x[i] = bendX4(z, t) * 0.5 + rad * Math.cos(ang);
+        o.y[i] = bendY4(z, t) * 0.5 + rad * Math.sin(ang);
+        o.z[i] = z;
+        o.tx[i] = -Math.sin(ang) * 0.35; o.ty[i] = Math.cos(ang) * 0.35; o.tz[i] = -1;
+        o.size[i] = size0[i] * Math.max(200, depth) / FOCAL;
+        o.alpha[i] = alpha0[i] * smoothstep(120, 520, depth) * smoothstep(3600, 2600, depth);
+      } else {
+        // Close bokeh strings rushing past lens (soft defocus via dest 6)
+        const u = fract(p0[i] + t * 0.32), depth = lerp(110, 860, u), ang = p1[i] + t * 0.18, z = camZ - depth;
+        o.x[i] = bendX4(z, t) + p2[i] * Math.cos(ang);
+        o.y[i] = bendY4(z, t) + p2[i] * Math.sin(ang);
+        o.z[i] = z;
+        o.tx[i] = -Math.sin(ang); o.ty[i] = Math.cos(ang); o.tz[i] = 0;
+        o.size[i] = size0[i] * Math.max(140, depth) / FOCAL;
+        o.alpha[i] = alpha0[i] * Math.sin(u * PI) * 0.85;
+      }
+    }
+  }
+
+  // ===========================================================================
+  // SCENE 5 (32–40s) "you broke through." — psychedelic cosmic flower mandala
+  // Local kinds: 1 petal vein words ("petal"/"bloom"/"open"), 2 petal rose-gold rim words,
+  //              3 teal glowing geometric web ("open"), 4 deeper drifting consciousness words
+  // ===========================================================================
+  const PETAL_DEFS = [
+    { K: 12, r0: 120, L: 680, halfW: 142, zL: -45, dir: 1, speed: 0.05, NV: 16, sp: 7.6 },
+    { K: 12, r0: 95, L: 545, halfW: 116, zL: 42, dir: -1, speed: 0.07, NV: 15, sp: 7.4, offset: PI / 12 },
+    { K: 8, r0: 68, L: 400, halfW: 88, zL: 112, dir: 1, speed: 0.09, NV: 13, sp: 7.2 },
+    { K: 6, r0: 40, L: 268, halfW: 62, zL: 178, dir: -1, speed: 0.12, NV: 10, sp: 7.0, offset: PI / 6 },
+    { K: 6, r0: 14, L: 165, halfW: 36, zL: 232, dir: 1, speed: 0.15, NV: 7, sp: 6.8, offset: 0.4 }
+  ];
+  const PETAL_LIST = [];
+  const petERx = new Float32Array(64), petERy = new Float32Array(64), petETx = new Float32Array(64), petETy = new Float32Array(64);
+  const petCC = new Float32Array(64), petSC = new Float32Array(64), petZL = new Float32Array(64);
+
+  function mandalaOpenT(t) { return smoother(30.8, 35.8, t); }
+
+  function initCh5() {
+    const a = [];
+    PETAL_LIST.length = 0;
+    const camNom = 1960;
+    for (let li = 0; li < PETAL_DEFS.length; li++) {
+      const cfg = PETAL_DEFS[li], depthNom = camNom - cfg.zL, Fw = cfg.sp * depthNom / FOCAL;
+      for (let k = 0; k < cfg.K; k++) {
+        const pi = PETAL_LIST.length, baseAng = (k / cfg.K) * TAU + (cfg.offset || 0);
+        PETAL_LIST.push({ pi, layer: li, baseAng, r0: cfg.r0, L: cfg.L, halfW: cfg.halfW, zL: cfg.zL, dir: cfg.dir, speed: cfg.speed, ph: rand() * TAU });
+
+        for (let v = 0; v < cfg.NV; v++) {
+          const vf = cfg.NV === 1 ? 0 : (v / (cfg.NV - 1)) * 2 - 1, vOff = vf * 0.86;
+          const isTeal = (v % 6 === (li % 6)); // selected glowing teal vein filaments
+          const toks = [CH5_PETAL_WORDS[(v + li) % 3], CH5_PETAL_WORDS[(v + li + 1) % 3]];
+          const spanS = 0.90 - 0.10 * Math.abs(vOff);
+          const packed = packTokensAlong(spanS * cfg.L, toks, Fw, 0, 0.6);
+          for (const pk of packed) {
+            const sPos = 0.035 + pk.u * spanS, wEnv = petalEnv(sPos), dw = petalEnvD(sPos);
+            let baseCol;
+            if (isTeal) baseCol = 15 + Math.floor(rand() * 6); // bright teal palGlow indices
+            else {
+              baseCol = 7.5 + 5.5 * sPos + Math.abs(vOff) * 1.6; // rich purple/magenta body
+              if (sPos > 0.78) baseCol += (sPos - 0.78) * 14;     // rose tip
+              baseCol += (rand() - 0.5) * 2.0;
+            }
+            a.push(item(1, {
+              p0: sPos, p1: vOff, p2: rand(), p3: pi, x: wEnv, y: dw,
+              size: Fw, pg: 0, add: isTeal ? 1 : 0, hint: 1,
+              col: clampCol(isTeal ? Math.min(baseCol, 17) : Math.min(baseCol, 18)),
+              alpha: 0.96, glow: isTeal ? 0.62 : 0.04, str: isTeal ? 'open' : pk.str
+            }));
+          }
+        }
+        // Petal outline streams tracing petal silhouette in warm rose-gold ("bloom" / "open")
+        const rimSteps = Math.max(8, Math.round(cfg.L / 30));
+        for (let side = -1; side <= 1; side += 2) {
+          for (let j = 0; j < rimSteps; j++) {
+            const sPos = 0.06 + (j / (rimSteps - 1)) * 0.93;
+            a.push(item(2, {
+              p0: sPos, p1: side * 1.02, p3: pi, x: petalEnv(sPos), y: petalEnvD(sPos),
+              size: Fw * 0.95, pg: 0, add: 0, hint: 1, col: clampCol(18 + (j % 3) * 0.6), alpha: 0.95, str: j % 2 === 0 ? 'bloom' : 'open'
+            }));
+          }
+        }
+      }
+    }
+
+    // Glowing teal sacred-geometry web rings ("open") in deeper space
+    const webR = [335, 565, 795];
+    for (let r = 0; r < webR.length; r++) {
+      const R = webR[r], spScreen = 6.0 + r, FwW = spScreen * (camNom + 140) / FOCAL;
+      const pl = ringPhraseRepeats(R, 'open', FwW, 0, 2.6, r * 0.5);
+      for (const p of pl) {
+        a.push(item(3, {
+          x: Math.cos(p.ang) * R, y: Math.sin(p.ang) * R, z: -110 - r * 40,
+          p0: p.ang, p1: R, p2: r, size: FwW, pg: 0, add: 1, hint: 1,
+          col: 12 + r * 2, alpha: 0.72, glow: 0.62, str: 'open'
+        }));
+      }
+    }
+
+    // Deeper drifting consciousness words in indigo & magenta space (crisp individual words + soft fg bokeh)
+    const deepW = ['consciousness', 'you', 'are', 'not', 'your', 'body', 'open'];
+    for (let k = 0; k < 1020; k++) {
+      const isFG = k % 11 === 0, z = isFG ? (180 + rand() * 520) : (-2100 + rand() * 1650);
+      const ang = rand() * TAU, rad = isFG ? (620 + rand() * 1250) : (420 + Math.pow(rand(), 0.8) * 2150);
+      a.push(item(4, {
+        x: Math.cos(ang) * rad, y: Math.sin(ang) * rad, z: z, p0: rand() * TAU, p1: isFG ? 1 : 0,
+        p3: isFG ? 38 : (7.6 + rand() * 3.0),
+        size: isFG ? 38 : 9, pg: 1, hint: isFG ? 3 : 1,
+        col: isFG ? clampCol(8 + rand() * 6) : clampCol(10 + rand() * 8), alpha: isFG ? 0.42 : 0.52,
+        str: isFG ? 'open' : deepW[k % deepW.length]
+      }));
+    }
+    return a;
+  }
+
+  function buildCh5(t, S, o) {
+    const N = S.count, openB = mandalaOpenT(t), breath = 0.03 * Math.sin(t * 0.75);
+    for (let pi = 0; pi < PETAL_LIST.length; pi++) {
+      const pd = PETAL_LIST[pi], ang = pd.baseAng + pd.dir * t * pd.speed;
+      petERx[pi] = Math.cos(ang); petERy[pi] = Math.sin(ang);
+      petETx[pi] = -Math.sin(ang); petETy[pi] = Math.cos(ang);
+      const cupA = lerp(1.05 - pd.layer * 0.04, 0.12 + pd.layer * 0.03, openB) + breath * (1 + pd.layer * 0.2);
+      petCC[pi] = Math.cos(cupA); petSC[pi] = Math.sin(cupA);
+      petZL[pi] = lerp(pd.zL - 210 * (1 - openB), pd.zL, openB);
+    }
+
+    const p0 = S.p0, p1 = S.p1, p2 = S.p2, p3 = S.p3, x0 = S.x0, y0 = S.y0, z0 = S.z0, size0 = S.size0, alpha0 = S.alpha0, col0 = S.col0;
+    const camEz5 = camScene(4, t).ez;
+    for (let i = 0; i < N; i++) {
+      const k = S.kind[i];
+      o.txt[i] = S.str[i]; o.pg[i] = S.pg[i]; o.add[i] = S.add0[i];
+      o.size[i] = size0[i]; o.alpha[i] = alpha0[i]; o.col[i] = col0[i]; o.glow[i] = S.glow0[i];
+
+      if (k === 1 || k === 2) {
+        const pi = S.p3[i] | 0, pd = PETAL_LIST[pi], s = p0[i], v = p1[i], wEnv = x0[i], dw = y0[i];
+        const along = s * pd.L, rad = pd.r0 + along * petCC[pi];
+        const zOff = along * petSC[pi] + v * v * wEnv * 14 + 10 * Math.sin(s * 6 + t * 0.9 + pd.ph) * s;
+        const across = v * wEnv * pd.halfW, erx = petERx[pi], ery = petERy[pi], etx = petETx[pi], ety = petETy[pi];
+        o.x[i] = erx * rad + etx * across; o.y[i] = ery * rad + ety * across; o.z[i] = petZL[pi] + zOff;
+        const dR = pd.L * petCC[pi] + 10 * Math.cos(s * 6 + t * 0.9 + pd.ph), dA = v * dw * pd.halfW;
+        o.tx[i] = erx * dR + etx * dA; o.ty[i] = ery * dR + ety * dA; o.tz[i] = pd.L * petSC[pi];
+        const tipFade = clamp(1 - Math.abs(v) * 0.9 * Math.pow(s, 3), 0.2, 1);
+        o.alpha[i] = alpha0[i] * smoothstep(0.02, 0.12, s) * tipFade * (0.4 + 0.6 * openB);
+        if (k === 1 && o.add[i] === 0) {
+          o.col[i] = clampCol(col0[i] + 1.8 * Math.cos(v * 1.5) * Math.sin(s * PI));
+          o.glow[i] = 0.04;
+        }
+      } else if (k === 3) {
+        const rr = p1[i] * (0.97 + 0.03 * Math.sin(t * 0.8 + p2[i])), dir = p2[i] % 2 === 0 ? 1 : -1;
+        const ang = p0[i] + t * 0.065 * dir;
+        o.x[i] = Math.cos(ang) * rr; o.y[i] = Math.sin(ang) * rr; o.z[i] = z0[i] + 45 * Math.sin(t * 0.6 + rr * 0.01);
+        o.tx[i] = -Math.sin(ang); o.ty[i] = Math.cos(ang); o.tz[i] = 0;
+      } else {
+        const ph = p0[i], isFG = p1[i] > 0.5, swirl = t * (isFG ? 0.05 : 0.018), cs = Math.cos(swirl), sn = Math.sin(swirl);
+        const x = x0[i] + 60 * Math.sin(t * 0.16 + ph), y = y0[i] + 50 * Math.cos(t * 0.14 + ph);
+        o.x[i] = x * cs - y * sn; o.y[i] = x * sn + y * cs; o.z[i] = z0[i] + 50 * Math.sin(t * 0.1 + ph);
+        o.tx[i] = 1; o.ty[i] = 0.05 * Math.sin(t * 0.2 + ph); o.tz[i] = 0;
+        o.size[i] = p3[i] * Math.max(200, camEz5 - o.z[i]) / FOCAL;
+        o.alpha[i] = alpha0[i] * (0.72 + 0.28 * Math.sin(t * 0.35 + ph));
+      }
+    }
+  }
+
+  // ===========================================================================
+  // SCENE 6 (40–48s) "be not afraid." — seraphim / ophanim biblical vision
+  // Local kinds: 1 golden wheel text tracks (interlocking ellipses), 2 seraphim wing plume words,
+  //              3 many watching eyes (rim & iris words), 4 golden ascending light motes
+  // ===========================================================================
+  const WG_TRACKS = [];
+  const AUR6_TRACKS = [
+    { Rx: 690, Ry: 242, rot: 0.0, sp: 7, add: 0, col: 17, tokens: CH6_PHRASES },
+    { Rx: 648, Ry: 218, rot: 0.04, sp: 7, add: 1, col: 12, tokens: ['light'] },
+    { Rx: 606, Ry: 194, rot: -0.03, sp: 7, add: 0, col: 18, tokens: CH6_PHRASES },
+    { Rx: 566, Ry: 170, rot: 0.03, sp: 7, add: 1, col: 13, tokens: ['light'] }
+  ];
+  const WING_DEFS = [
+    { baseAng: -2.16, spread: 0.82, Lpx: 590, shR: 175, bend: 36, depth: 1720, ph: 0.2 },
+    { baseAng: -0.98, spread: 0.82, Lpx: 590, shR: 175, bend: -36, depth: 1720, ph: 0.2 },
+    { baseAng: -3.03, spread: 0.78, Lpx: 770, shR: 185, bend: 42, depth: 1680, ph: 1.4 },
+    { baseAng: -0.11, spread: 0.78, Lpx: 770, shR: 185, bend: -42, depth: 1680, ph: 1.4 },
+    { baseAng: 2.28, spread: 0.76, Lpx: 540, shR: 180, bend: -32, depth: 1800, ph: 2.7 },
+    { baseAng: 0.86, spread: 0.76, Lpx: 540, shR: 180, bend: 32, depth: 1800, ph: 2.7 }
+  ];
+  const FEATHER6 = []; // per feather: { wi, f, uf, bx, by, angF, lenPx, bendPx, halfWpx, depth, ph }
+  const SER_EYE6_HOST = []; // per eye { kind:0 wheel | 1 fixed, track, th0, x, y, scale }
+  const EYE6_SLOTS = []; // per eye -> array of { ox, oy, angS, sp, col, str }
+  const WG_EL = { x: 0, y: 0, angS: 0 };
+  const serEyeCX6 = new Float32Array(80), serEyeCY6 = new Float32Array(80), serEyeD6 = new Float32Array(80);
+  const feDX = new Float32Array(100), feDY = new Float32Array(100), feBX = new Float32Array(100), feBY = new Float32Array(100);
+
+  function initCh6() {
+    const a = [];
+    // Wheel tracks: interlocking golden concentric tilted ellipses (min semi-axis >= 228 so center stays open)
+    const families = [
+      { Rx: 430, Ry: 250, rotA: 0.0, n: 6, dir: 1 },
+      { Rx: 560, Ry: 285, rotA: 0.52, n: 7, dir: -1 },
+      { Rx: 675, Ry: 310, rotA: -0.56, n: 7, dir: 1 },
+      { Rx: 790, Ry: 355, rotA: 1.05, n: 6, dir: -1 },
+      { Rx: 880, Ry: 405, rotA: -1.02, n: 5, dir: 1 }
+    ];
+    for (let f = 0; f < families.length; f++) {
+      const fm = families[f];
+      for (let tr = 0; tr < fm.n; tr++) {
+        const ti = WG_TRACKS.length, off = (tr - (fm.n - 1) * 0.5) * 14;
+        const Rx = fm.Rx + off * 1.5, Ry = Math.max(230, fm.Ry + off);
+        const phrase = CH6_PHRASES[(f + tr) % CH6_PHRASES.length], sp = 7.2 - f * 0.25;
+        const useWords = (tr % 3 === 1);
+        WG_TRACKS.push({ Rx, Ry, rotA: fm.rotA + tr * 0.035, spin: fm.dir * (0.05 + 0.012 * tr), pg: (tr % 4 === 0) ? 1 : 0, glowTrack: (tr === 0) });
+        const tk = WG_TRACKS[ti];
+        const pl = useWords ? ellipseArcWords(Rx, Ry, phrase.split(' '), sp, 1.2) : ellipseArcWords(Rx, Ry, [phrase], sp, 2.0);
+        for (const p of pl) {
+          const isAdd = tk.glowTrack && ((p.th * 10 | 0) % 3 === 0); // only a subtle glow subset on ring 0
+          const col = isAdd ? 13 : (tk.pg === 0 ? clampCol(12 + ((ti + Math.floor(p.th * 3)) % 8)) : clampCol(12 + (ti % 7)));
+          a.push(item(1, {
+            p0: p.th, p1: ti, size: sp, pg: isAdd ? 0 : tk.pg, add: isAdd ? 1 : 0, hint: 1,
+            col: col, alpha: 0.96, glow: isAdd ? 0.58 : 0.04, str: p.str
+          }));
+        }
+      }
+    }
+
+    // 6 wings x 12 sculpted feather plumes in screen space
+    FEATHER6.length = 0;
+    const F_W = 12;
+    for (let wi = 0; wi < 6; wi++) {
+      const wd = WING_DEFS[wi];
+      for (let f = 0; f < F_W; f++) {
+        const uf = f / (F_W - 1), prof = 0.62 + 0.44 * Math.sin(PI * (0.1 + 0.85 * uf));
+        const angF = wd.baseAng + (uf - 0.5) * wd.spread;
+        const rSh = wd.shR + uf * 95;
+        const bx = 960 + Math.cos(wd.baseAng + (uf - 0.5) * wd.spread * 0.7) * rSh;
+        const by = 540 + Math.sin(wd.baseAng + (uf - 0.5) * wd.spread * 0.7) * rSh;
+        const fi = FEATHER6.length, lenPx = wd.Lpx * prof, halfWpx = lerp(21, 15, uf);
+        FEATHER6.push({ wi, f, uf, bx, by, angF, lenPx, bendPx: wd.bend * (uf - 0.3), halfWpx, depth: wd.depth - uf * 40, ph: wd.ph + uf * 1.5 });
+
+        const NV = 4, spScreen = 7.4; // screen px font size on plumes
+        for (let vIdx = 0; vIdx < NV; vIdx++) {
+          const v = (vIdx / (NV - 1) * 2 - 1) * 0.84;
+          const toks = ['light', 'awake', 'light', 'word'];
+          // Approximate plume stream screen length from bend
+          const spanS = 0.90 - 0.12 * Math.abs(v);
+          const Lp = spanS * lenPx;
+          const packed = packTokensAlong(Lp, toks, spScreen, 0, 0.65);
+          for (const pk of packed) {
+            const sPos = 0.035 + pk.u * spanS, wEnv = petalEnv(sPos);
+            const isTip = sPos > 0.74, shade = isTip ? clampCol(14 + (sPos - 0.74) * 16) : clampCol(9 + sPos * 8 + (rand() - 0.5) * 2);
+            a.push(item(2, {
+              p0: sPos, p1: v, p2: pk.u, p3: fi, x: wEnv, y: petalEnvD(sPos),
+              size: spScreen, pg: isTip ? 1 : 0, add: 0, hint: 1, col: isTip ? clampCol(13 + shade * 0.3) : shade,
+              alpha: 0.97, glow: 0.05, str: isTip ? 'light' : pk.str
+            }));
+          }
+        }
+      }
+    }
+
+    // 56 watching eyes: 40 riding on wheel tracks, 16 on outer halo ring
+    SER_EYE6_HOST.length = 0; EYE6_SLOTS.length = 0;
+    const nTracks = WG_TRACKS.length;
+    for (let e = 0; e < 56; e++) {
+      let host;
+      if (e < 40) {
+        const trackIdx = (e * 7) % nTracks;
+        const tk = WG_TRACKS[trackIdx];
+        host = { type: 0, track: trackIdx, th0: (Math.floor(e * 7 / nTracks) + (e % 5) * 0.11) * TAU / 6 * 2.7, scale: 0.82 + (e % 3) * 0.14 };
+      } else {
+        const k = e - 40;
+        host = { type: 1, th0: (k / 16) * TAU, track: 0, scale: 0.95 };
+      }
+      SER_EYE6_HOST.push(host);
+      const rx = 44 * host.scale, ry = 20 * host.scale;
+      const rimPl = ellipseArcWords(rx, ry, ['awake', 'light'], 5.6, 1.0), slots = [];
+      for (let j = 0; j < rimPl.length; j++) {
+        const a0 = rimPl[j].th;
+        slots.push({
+          ox: rx * Math.cos(a0), oy: ry * Math.sin(a0),
+          angS: Math.atan2(ry * Math.cos(a0), -rx * Math.sin(a0)),
+          sp: 5.6, col: 15, str: rimPl[j].str
+        });
+      }
+      // Iris ring of tiny "light" words around dark pupil hole
+      for (let j = 0; j < 8; j++) {
+        const a0 = (j / 8) * TAU;
+        slots.push({ ox: 12 * host.scale * Math.cos(a0), oy: 12 * host.scale * Math.sin(a0), angS: a0 + HALF_PI, sp: 5.2, col: 22, str: 'light' });
+      }
+      EYE6_SLOTS.push(slots);
+      for (let s = 0; s < slots.length; s++) {
+        a.push(item(3, { p0: e, p1: s, size: slots[s].sp, pg: 1, hint: 1, col: slots[s].col, alpha: 1, glow: 0.02, str: slots[s].str }));
+      }
+    }
+
+    // Golden rising light motes behind vision (outside central title clearing)
+    for (let k = 0; k < 620; k++) {
+      const ang = rand() * TAU, r = 330 + rand() * 760;
+      a.push(item(4, {
+        x: 960 + Math.cos(ang) * r, y: 540 + Math.sin(ang) * r * 0.7, z: 2200,
+        p0: rand(), p1: 220 + rand() * 240, size: 6, pg: 0, add: 1, hint: 1,
+        col: 10 + Math.floor(rand() * 7), alpha: 0.5, glow: 0.4, str: 'light'
+      }));
+    }
+
+    // Inner sacred aureole framing the floating "BE NOT AFRAID" title in tiny glowing scripture words
+    for (let ti = 0; ti < AUR6_TRACKS.length; ti++) {
+      const tk = AUR6_TRACKS[ti];
+      const pl = ellipseArcWords(tk.Rx, tk.Ry, tk.tokens, tk.sp, 1.25);
+      for (const p of pl) {
+        a.push(item(5, {
+          p0: p.th, p1: ti, size: tk.sp, pg: 0, add: tk.add, hint: 1,
+          col: tk.col, alpha: 0.9, glow: tk.add ? 0.62 : 0.04, str: p.str
+        }));
+      }
+    }
+    // Bed of tiny warm-gold "light" words filling the center behind title so it floats in light
+    const bedTmp = [];
+    packRegionRows(536 - 108, 536 + 108, 15, 960 - 610, 960 + 610,
+      (x, y) => Math.pow((x - 960) / 600, 2) + Math.pow((y - 536) / 106, 2) <= 1,
+      ['light'], 7, 1.3, () => 0, bedTmp);
+    for (let j = 0; j < bedTmp.length; j++) {
+      const r = bedTmp[j];
+      a.push(item(6, {
+        x: r.px - 960, y: r.py - 536, z: 1950, p0: j * 0.7, p1: 0, size: 7, pg: 0, add: 0, hint: 1,
+        col: 10 + (j % 5), alpha: 0.88, glow: 0.03, str: 'light'
+      }));
+    }
+    return a;
+  }
+
+  function buildCh6(t, S, o) {
+    const N = S.count, cb = computeCamBasis(camScene(5, t));
+    const p0 = S.p0, p1 = S.p1, x0 = S.x0, y0 = S.y0, z0 = S.z0, size0 = S.size0, alpha0 = S.alpha0, col0 = S.col0;
+
+    // Feather direction rotation by slow breathing wings
+    for (let fi = 0; fi < FEATHER6.length; fi++) {
+      const fd = FEATHER6[fi], bAng = fd.angF + 0.045 * Math.sin(t * 0.8 + fd.ph);
+      feDX[fi] = Math.cos(bAng); feDY[fi] = Math.sin(bAng); feBX[fi] = fd.bx; feBY[fi] = fd.by;
+    }
+    // Watching eye centers riding on wheel tracks
+    for (let e = 0; e < SER_EYE6_HOST.length; e++) {
+      const h = SER_EYE6_HOST[e];
+      if (h.type === 0) {
+        const tk = WG_TRACKS[h.track], ang = h.th0 + t * tk.spin;
+        ellipseScreenPoint(960, 540, tk.Rx, tk.Ry, tk.rotA, ang, WG_EL);
+        serEyeCX6[e] = WG_EL.x; serEyeCY6[e] = WG_EL.y; serEyeD6[e] = 1700 - 90 * Math.sin(ang);
+      } else {
+        const ang = h.th0 + t * 0.04;
+        serEyeCX6[e] = 960 + Math.cos(ang) * 905; serEyeCY6[e] = 540 + Math.sin(ang) * 585; serEyeD6[e] = 1780;
+      }
+    }
+
+    for (let i = 0; i < N; i++) {
+      const k = S.kind[i];
+      o.txt[i] = S.str[i]; o.pg[i] = S.pg[i]; o.add[i] = S.add0[i];
+      o.size[i] = size0[i]; o.alpha[i] = alpha0[i]; o.col[i] = col0[i]; o.glow[i] = S.glow0[i];
+
+      if (k === 1) {
+        const tk = WG_TRACKS[p1[i] | 0], ang = p0[i] + t * tk.spin;
+        ellipseScreenPoint(960, 540, tk.Rx, tk.Ry, tk.rotA, ang, WG_EL);
+        putScreenWord(cb, WG_EL.x, WG_EL.y, 1760 - 120 * Math.sin(ang), size0[i], o, i);
+        setTanScreen(cb, WG_EL.angS, o, i);
+      } else if (k === 2) {
+        const fi = S.p3[i] | 0, fd = FEATHER6[fi], s = p0[i], v = p1[i], wEnv = x0[i], dw = y0[i];
+        const dx = feDX[fi], dy = feDY[fi], px = -dy, py = dx;
+        // Curved centerline point at s
+        const bend = fd.bendPx * Math.sin(PI * s), dBend = fd.bendPx * PI * Math.cos(PI * s);
+        const len = fd.lenPx;
+        const cx = fd.bx + dx * len * s + px * bend, cy = fd.by + dy * len * s + py * bend;
+        const ac = v * wEnv * fd.halfWpx;
+        const sx = cx + px * ac, sy = cy + py * ac;
+        // Tangent along stream
+        const dcx = dx * len + px * dBend, dcy = dy * len + py * dBend, dA = v * dw * fd.halfWpx;
+        const tsx = dcx + px * dA, tsy = dcy + py * dA;
+        putScreenWord(cb, sx, sy, fd.depth + Math.sin(PI * s) * 70, size0[i], o, i);
+        setTanScreen(cb, Math.atan2(tsy, tsx), o, i);
+        o.alpha[i] = alpha0[i] * smoothstep(0.03, 0.12, s) * (0.5 + 0.5 * smoothstep(38.5, 43, t));
+      } else if (k === 3) {
+        const e = p0[i] | 0, sl = EYE6_SLOTS[e][p1[i] | 0];
+        putScreenWord(cb, serEyeCX6[e] + sl.ox, serEyeCY6[e] + sl.oy, serEyeD6[e] - 10, size0[i], o, i);
+        setTanScreen(cb, sl.angS, o, i);
+      } else if (k === 5) {
+        const tk = AUR6_TRACKS[p1[i] | 0], ang = p0[i] + t * 0.018 * (p1[i] % 2 === 0 ? 1 : -1);
+        const tyA = 536 + 5 * Math.sin(t * 0.85);
+        ellipseScreenPoint(960, tyA, tk.Rx, tk.Ry, tk.rot, ang, WG_EL);
+        putScreenWord(cb, WG_EL.x, WG_EL.y, 1920, size0[i], o, i);
+        setTanScreen(cb, WG_EL.angS, o, i);
+      } else if (k === 4) {
+        const u = fract(p0[i] + t * 0.05);
+        const sx = x0[i] + 14 * Math.sin(t * 0.4 + p0[i] * 10), sy = y0[i] + u * p1[i] - p1[i] * 0.5;
+        putScreenWord(cb, sx, sy, z0[i], size0[i], o, i);
+        setTanScreen(cb, -HALF_PI, o, i);
+        o.alpha[i] = alpha0[i] * Math.sin(u * PI);
+      } else {
+        const tyA = 536 + 5 * Math.sin(t * 0.85);
+        const sx = 960 + x0[i] * (1 + 0.03 * Math.sin(t * 0.7)) + 6 * Math.sin(t * 0.9 + p0[i]);
+        putScreenWord(cb, sx, tyA + y0[i] * (1 + 0.03 * Math.cos(t * 0.6)), 1950, size0[i], o, i);
+        setTanScreen(cb, 0.06 * Math.sin(t * 0.5 + p0[i]), o, i);
+      }
+    }
+  }
+
+  // ===========================================================================
+  // SCENE 7 (48–56s) "i am that i am." — creation light burst -> sacred-heart iris
+  // Local kinds: 1 concentric iris phrase words, 2 inner gold "I AM" ring, 3 flame corona words
+  // All positions computed in screen space then placed in 3D via putScreenWord.
+  // ===========================================================================
+  const CH7_CX = 960, CH7_CY = 532;
+  const CH7_BURST_WORDS = ['Let there be light', 'light', 'light', 'I AM', 'Let there be light', 'light'];
+  function irisResolve7(t) { return smoother(49.4, 51.35, t); }
+  function flashEnv7(t) { return smoothstep(53.5, 54.2, t) * (1 - smoothstep(54.2, 54.85, t)); }
+  function inkMix7(t) { return 0.55 * smoothstep(54.22, 54.88, t); }
+
+  function initCh7() {
+    const a = [];
+    // 44 concentric rings from pupil rim (screen r=122px) out to r=456px (clean non-overlapping word rings)
+    const RINGS = 44, r0Px = 122, r1Px = 456, spScreen = 7.4;
+    for (let r = 0; r < RINGS; r++) {
+      const rr = lerp(r0Px, r1Px, r / (RINGS - 1)), phrase = CH7_IRIS_PHRASES[r % CH7_IRIS_PHRASES.length];
+      const pl = ringCurvedWords(rr, phrase, spScreen, 0, 0.95);
+      const isGold = (r % 7 === 3 || r === 0 || r === RINGS - 1);
+      const isBlush = (!isGold && (r % 6 === 2 || r % 11 === 5));
+      for (const p of pl) {
+        let col, pg, gl;
+        if (isGold) { pg = 1; col = 15 + (r % 4); gl = 0.62; }
+        else if (isBlush) { pg = 0; col = 20 + (r % 4); gl = (r % 12 === 5) ? 0.58 : 0.08; }
+        else { pg = 0; col = (r % 4 === 0) ? (9 + (r % 2)) : (13 + (r % 4)); gl = 0.04; }
+        a.push(item(1, {
+          p0: p.ang, p1: rr, p2: rand(), p3: r, size: spScreen, pg: pg, hint: 1,
+          col: clampCol(col), alpha: 0.98, glow: gl, str: p.str
+        }));
+      }
+    }
+
+    // Inner pupil gold "I AM" ring (at screen radius 106px around pupil)
+    const iAmPl = ringPhraseRepeats(106, 'I AM', 7.8, 0, 1.5);
+    for (const p of iAmPl) {
+      a.push(item(2, { p0: p.ang, p1: 106, p2: rand(), p3: 99, size: 7.8, pg: 1, hint: 1, col: 17, alpha: 1, glow: 0.62, str: 'I AM' }));
+    }
+
+    // Sacred golden flame corona radiating outward around outer iris ("light of the world" words)
+    for (let tg = 0; tg < 36; tg++) {
+      const baseA = (tg / 36) * TAU;
+      const toks = ['light', 'of', 'the', 'world', 'light'];
+      for (let j = 0; j < 14; j++) {
+        a.push(item(3, {
+          p0: baseA + (j % 2 === 0 ? -0.012 : 0.012), p1: (j + 0.5) / 14, p2: rand(), p3: tg,
+          size: 7, pg: 1, hint: 1, col: clampCol(13 + (j % 4)), alpha: 0.9, glow: 0.6,
+          str: toks[(j + tg) % toks.length]
+        }));
+      }
+    }
+    return a;
+  }
+
+  function buildCh7(t, S, o) {
+    const N = S.count, cb = computeCamBasis(camScene(6, t)), irBase = irisResolve7(t), burstScale = 0.5 + 0.5 * smoothstep(48, 50.5, t);
+
+    for (let i = 0; i < N; i++) {
+      const k = S.kind[i];
+      const ir = clamp((irBase - 0.14 * S.p2[i]) / 0.86, 0, 1), irm = ir * ir * (3 - 2 * ir);
+
+      // 1) Iris position on screen (concentric rings around CH7_CX, CH7_CY)
+      let exS = 0, eyS = 0, eAngS = 0, eAlpha = 1, eCol = S.col0[i], ePg = S.pg[i], eSize = S.size0[i];
+      if (k === 1 || k === 2) {
+        const ang = S.p0[i] + t * (k === 2 ? 0.07 : (S.p3[i] % 2 === 0 ? 0.018 : -0.014)) + t * 0.006;
+        const rr = S.p1[i] * (1 + 0.004 * Math.sin(t * 0.9 + S.p3[i]));
+        exS = CH7_CX + rr * Math.cos(ang); eyS = CH7_CY + rr * Math.sin(ang);
+        eAngS = Math.atan2(Math.cos(ang), -Math.sin(ang));
+        eAlpha = (k === 1 ? (0.88 + 0.12 * Math.sin(rr * 0.15 - t * 1.6)) : 1);
+        eCol = clampCol(eCol + 2 * Math.sin(rr * 0.08 - t * 1.5 + S.p0[i] * 2));
+      } else {
+        // Radial golden flame tongue extending outward from outer iris rim (screen y down)
+        const baseA = S.p0[i] + 0.016 * Math.sin(t * 0.9 + S.p3[i]), u = S.p1[i];
+        const upW = Math.max(0, -Math.sin(baseA));
+        const rOut = 464 + u * (52 + upW * 48);
+        const sway = Math.sin(u * PI) * (14 * Math.sin(t * 1.5 + S.p3[i]) + (u - 0.4) * 16);
+        exS = CH7_CX + Math.cos(baseA) * rOut - Math.sin(baseA) * sway;
+        eyS = CH7_CY + Math.sin(baseA) * rOut + Math.cos(baseA) * sway;
+        eAngS = baseA;
+        eAlpha = Math.pow(1 - u, 0.8) * 0.92;
+        eCol = clampCol(eCol - u * 2.5 + 1.5 * Math.sin(t * 1.2 + S.p3[i]));
+      }
+
+      // 2) Creation burst on screen: radial rays expanding from center to all corners
+      const bAng = S.p0[i] + (S.p2[i] - 0.5) * 0.25;
+      const u = fract(S.p2[i] * 7.31 + t * 0.52);
+      const rPxB = (14 + Math.pow(u, 0.95) * 1450) * (0.55 + 0.75 * burstScale);
+      const bxS = CH7_CX + rPxB * Math.cos(bAng), byS = CH7_CY + rPxB * Math.sin(bAng);
+
+      const sx = bxS * (1 - irm) + exS * irm, sy = byS * (1 - irm) + eyS * irm;
+      // Interpolate angle smoothly (via tangent vectors)
+      const vtx = Math.cos(bAng) * (1 - irm) + Math.cos(eAngS) * irm, vty = Math.sin(bAng) * (1 - irm) + Math.sin(eAngS) * irm;
+      const depth = lerp(2350 - u * 600, 2480, irm);
+
+      putScreenWord(cb, sx, sy, depth, eSize, o, i);
+      setTanScreen(cb, Math.atan2(vty, vtx), o, i);
+      o.alpha[i] = lerp(0.82 * (1 - smoothstep(0.6, 1.0, u)), eAlpha, irm);
+
+      const useIrisStyle = irm > (0.3 + 0.4 * S.p2[i]);
+      if (!useIrisStyle) {
+        // Blinding white-gold divine light made of glowing words
+        o.add[i] = 1;
+        const pk = CH7_BURST_WORDS[Math.floor(hash11(i * 53 + 19) * CH7_BURST_WORDS.length)];
+        o.txt[i] = pk;
+        o.pg[i] = 0;
+        o.col[i] = clampCol(11 + S.p2[i] * 8 + (1 - u) * 3); // warm gold-white palGlow colors (not pure white)
+        o.glow[i] = 0.72;
+      } else {
+        o.txt[i] = S.str[i]; o.short[i] = S.short[i];
+        o.pg[i] = ePg; o.add[i] = 0; o.col[i] = eCol; o.glow[i] = S.glow0[i];
+      }
+    }
+  }
+
+  // ===========================================================================
+  // SCENE 8 (56–64s) "the code is you." — red/magenta spiral tunnel -> intimate eye
+  // Eye role codes in eyeHome.role: 1 iris, 2/3 upper/lower lids, 4/5 lashes, 6 sclera, 7 Saturn ring
+  // ===========================================================================
+  function eyeResolve8(t) { return smoother(60.15, 62.05, t); }
+  function closeOpen8(t) { return clamp(1 - smoother(63.16, 63.96, t), 0.035, 1); }
+  let ch8Eye = [];
+  const ch8EyeMeta = [];
+
+  function initCh8() {
+    const eyeSpecs = [], rE = mulberry32(62626);
+
+    // Iris fine words: strictly "light" and "i am" along radial fibers (3 clean non-overlapping zones)
+    const izBand8 = R_IRIS * 0.985 - 158 * 1.03;
+    const izones = [
+      { NF: 105, rf0: 0.0, rf1: 0.335, K: 5 },
+      { NF: 170, rf0: 0.335, rf1: 0.67, K: 5 },
+      { NF: 230, rf0: 0.67, rf1: 1.0, K: 5 }
+    ];
+    for (let zi = 0; zi < izones.length; zi++) {
+      const z = izones[zi], spanPx = (z.rf1 - z.rf0) * izBand8, dzR = (z.rf1 - z.rf0) / z.K;
+      for (let f = 0; f < z.NF; f++) {
+        const strOne = (f % 3 === 0) ? 'i am' : 'light', phi = (f / z.NF) * TAU + zi * 0.009 + (rE() - 0.5) * 0.003;
+        const fit = fitCurve(spanPx, [strOne], z.K, 0, 1.0);
+        for (let k = 0; k < z.K; k++) {
+          const rf = lerp(z.rf0 + dzR * 0.45, z.rf1 - dzR * 0.45, k / (z.K - 1));
+          let col = rf > 0.88 ? lerp(7, 3, (rf - 0.88) / 0.12) : (13.5 + 2 * Math.sin(rf * 7.0)) + (rf < 0.22 ? lerp(4, 0, rf / 0.22) : 0);
+          eyeSpecs.push({ role: 1, a: rf, b: phi, size: Math.min(fit.Fw, 9.6), str: strOne, col: clampCol(col + (rE() - 0.5) * 2), pg: 0 });
+        }
+      }
+    }
+
+    // Eyelids ("light" / "i am" words typeset along curved folds) pg=1 wine-plum
+    const openRef = 0.88;
+    for (let row = 0; row < 14; row++) {
+      const d = 10 + row * 13.5, FwL = lerp(9.4, 7.8, row / 13);
+      let arc = 0, px = -LID_L * 0.91, py = yUpperLid(-0.91, openRef);
+      for (let st = 1; st <= 40; st++) { const s = -0.91 + (st / 40) * 1.82, x = LID_L * s, y = yUpperLid(s, openRef); arc += Math.hypot(x - px, y - py); px = x; py = y; }
+      const pl = packTokensAlong(arc * 0.98, ['light', 'i am'], FwL, 0, 1.1);
+      for (const pk of pl) eyeSpecs.push({ role: 2, a: -0.9 + pk.u * 1.8, b: d, size: FwL, str: pk.str, col: clampCol((row < 2 ? 19 : 13) - Math.floor(row / 7) + rE()), pg: 1 });
+    }
+    for (let row = 0; row < 11; row++) {
+      const d = 10 + row * 13.5, FwL = lerp(8.8, 7.4, row / 10);
+      let arc = 0, px = -LID_L * 0.9, py = yLowerLid(-0.9, openRef);
+      for (let st = 1; st <= 40; st++) { const s = -0.9 + (st / 40) * 1.8, x = LID_L * s, y = yLowerLid(s, openRef); arc += Math.hypot(x - px, y - py); px = x; py = y; }
+      const pl = packTokensAlong(arc * 0.98, ['light', 'i am'], FwL, 0, 1.1);
+      for (const pk of pl) eyeSpecs.push({ role: 3, a: -0.89 + pk.u * 1.78, b: d, size: FwL, str: pk.str, col: clampCol((row < 2 ? 19 : 12) - Math.floor(row / 5) + rE()), pg: 1 });
+    }
+
+    // Sclera ("light" / "i am" soft rose words): open, legible concentric arcs hugging circular limbus
+    const openScl8 = 1.0;
+    let si8 = 0, sr8 = 0;
+    for (let rk = R_IRIS * 1.0; rk <= 1060; rk += 20, sr8++) {
+      const thOff = rE() * TAU, dTh = 26 / rk;
+      for (let th = 0; th < TAU - dTh * 0.5; th += dTh) {
+        const lx = rk * Math.cos(th + thOff), ly = rk * Math.sin(th + thOff), s = lx / LID_L;
+        if (Math.abs(s) > 0.91) continue;
+        const yU = yUpperLid(s, openScl8), yL = yLowerLid(s, openScl8);
+        if (ly > yU - 15 || ly < yL + 12) continue;
+        const q = si8++;
+        eyeSpecs.push({
+          role: 6, a: s, b: (ly - yL) / (yU - yL), size: 9.3,
+          str: q % 3 === 0 ? 'i am' : 'light', col: 16 + (q % 4), pg: 0
+        });
+      }
+    }
+    // Lashes tiny "light" words
+    for (let k = 0; k < 150; k++) eyeSpecs.push({ role: 4, a: -0.87 + (k / 149) * 1.74, b: 1, size: 7.2, str: 'light', col: 1, pg: 1 });
+    for (let k = 0; k < 85; k++) eyeSpecs.push({ role: 5, a: -0.72 + (k / 84) * 1.44, b: 1, size: 6.4, str: 'light', col: 1, pg: 1 });
+    // Thin luminous Saturn ring inside pupil ("i am" / "light")
+    for (let tr = 0; tr < 2; tr++) {
+      for (let j = 0; j < 84; j++) {
+        eyeSpecs.push({
+          role: 7, a: (j / 84) * TAU + tr * 0.05, b: tr, size: tr === 0 ? 6.6 : 6.0,
+          str: j % 2 === 0 ? 'i am' : 'light', col: tr === 0 ? 15 : 11, pg: 0
+        });
+      }
+    }
+
+    // Shuffle eyeSpecs so tunnel rings spread evenly across all eye features
+    const rSh = mulberry32(919191);
+    for (let i = eyeSpecs.length - 1; i > 0; i--) {
+      const j = Math.floor(rSh() * (i + 1)); const t = eyeSpecs[i]; eyeSpecs[i] = eyeSpecs[j]; eyeSpecs[j] = t;
+    }
+    const target = eyeSpecs.length, tunPl = [];
+    let r = 0;
+    while (tunPl.length < target + 160) {
+      const uBase = (r + 0.5) / 124, phrase = CH8_TUN_PHRASES[r % 4];
+      const R_est = 1520 * Math.pow(150 / 1520, uBase), uEstZ = 420 - 2650 * uBase, depthNom = Math.max(420, 1480 - uEstZ);
+      const sp = lerp(11.4, 6.8, uBase), Fw = sp * depthNom / FOCAL;
+      const pl = ringCurvedWords(R_est, phrase, Fw, 0, 0.75);
+      const ringPg = (phrase === 'WAKE UP' || phrase === 'you are the code') ? 1 : 0;
+      const baseCol = ringPg === 1 ? (13 + (r % 7)) : (12 + (r % 10));
+      for (const p of pl) tunPl.push({ p0: p.ang, p1: uBase % 1, p2: r, size: Fw, pg: ringPg, col: baseCol, str: p.str });
+      r++;
+    }
+
+    const items = new Array(target);
+    for (let i = 0; i < target; i++) {
+      const tp = tunPl[Math.floor(i * tunPl.length / target)];
+      const it = item(1, {
+        p0: tp.p0, p1: tp.p1, p2: tp.p2, p3: rE(), size: tp.size, pg: tp.pg, hint: 1,
+        col: tp.col, alpha: 0.97, str: tp.str
+      });
+      it.eyeHome = eyeSpecs[i];
+      items[i] = it;
+    }
+    for (let i = items.length - 1; i > 0; i--) {
+      const j = Math.floor(rSh() * (i + 1)); const t = items[i]; items[i] = items[j]; items[j] = t;
+    }
+    ch8EyeMeta.length = 0;
+    return items;
+  }
+
+  function buildCh8(t, S, o) {
+    const N = S.count, erG = eyeResolve8(t), open = closeOpen8(t), pupR = 158 + 5 * Math.sin(t * 0.5);
+
+    for (let i = 0; i < N; i++) {
+      const eh = ch8Eye[i];
+      // Tunnel ring spiraling inward
+      const u = fract(S.p1[i] + t * 0.12), Rtun = 1520 * Math.pow(145 / 1520, u), zTun = 380 - 2650 * u;
+      const tw = S.p0[i] + u * 4.6 + t * 0.45;
+      const txPos = Rtun * Math.cos(tw), tyPos = Rtun * Math.sin(tw) + 20;
+      const ttx = -Math.sin(tw) * 0.92 - Math.cos(tw) * 0.22, tty = Math.cos(tw) * 0.92 - Math.sin(tw) * 0.22;
+      const tAlpha = smoothstep(0.0, 0.08, u) * (1 - smoothstep(0.9, 1.0, u));
+
+      let lx = 0, ly = 0, lz = 0, ltx = 1, lty = 0, ltz = 0;
+      let eAlpha = 1, eCol = eh.col, ePg = eh.pg, eAdd = 0, eGlow = 0.03;
+      const role = eh.role;
+      if (role === 1) {
+        const rf = eh.a, phi = eh.b + t * 0.02, r = lerp(pupR * 1.03, R_IRIS * 0.985, rf);
+        const cp = Math.cos(phi), sp = Math.sin(phi);
+        lx = r * cp; ly = r * sp; lz = -32 + 26 * rf * rf + 4 * Math.sin(phi * 61 + rf * 21);
+        ltx = cp; lty = sp; ltz = 0.12;
+        const sP = clamp(lx / LID_L, -0.98, 0.98), yU = yUpperLid(sP, open);
+        eCol = clampCol(eh.col - smoothstep(yU - 165, yU - 8, ly) * 6.5 + 1.8 * Math.sin(phi * 47 + rf * 30));
+        if (ly > yU - 2 || ly < yLowerLid(sP, open) + 2) eAlpha = 0;
+      } else if (role === 2 || role === 3) {
+        const side = role === 2 ? 1 : -1, s = eh.a, d = eh.b;
+        const xC = LID_L * s, yC = side > 0 ? yUpperLid(s, open) : yLowerLid(s, open);
+        const dyds = side > 0 ? open * 505 * lidEnvD(s) : -open * 435 * lidEnvD(s), dyx = dyds / LID_L, norm = Math.sqrt(1 + dyx * dyx);
+        const offMul = lerp(0.58, 1, open);
+        lx = xC + (-dyx / norm) * side * d * offMul; ly = yC + (side / norm) * d * offMul; lz = zLidSurf(lx, ly) + 14;
+        const s2 = clamp(s + 0.004, -0.97, 0.97), xc2 = LID_L * s2, yc2 = side > 0 ? yUpperLid(s2, open) : yLowerLid(s2, open);
+        const dyds2 = side > 0 ? open * 505 * lidEnvD(s2) : -open * 435 * lidEnvD(s2), dyx2 = dyds2 / LID_L, n2 = Math.sqrt(1 + dyx2 * dyx2);
+        const lx2 = xc2 + (-dyx2 / n2) * side * d * offMul, ly2 = yc2 + (side / n2) * d * offMul;
+        ltx = lx2 - lx; lty = ly2 - ly; ltz = (zLidSurf(lx2, ly2) + 14) - lz;
+        eAlpha = 0.5 + 0.5 * (1 - d / 320);
+      } else if (role === 4 || role === 5) {
+        const side = role === 4 ? 1 : -1, s = eh.a, yC = side > 0 ? yUpperLid(s, open) : yLowerLid(s, open);
+        const dyds = side > 0 ? open * 505 * lidEnvD(s) : -open * 435 * lidEnvD(s), dyx = dyds / LID_L, norm = Math.sqrt(1 + dyx * dyx);
+        const dxu = (-dyx / norm) * side + s * 0.4, dyu = side / norm, ll = Math.hypot(dxu, dyu) || 1;
+        lx = LID_L * s + (dxu / ll) * 15; ly = yC + (dyu / ll) * 15; lz = zLidSurf(lx, ly) + 30;
+        ltx = dxu / ll; lty = dyu / ll; ltz = 0.1;
+        ePg = 1; eCol = 1; eAlpha = (0.4 + 0.6 * open) * open;
+      } else if (role === 6) {
+        const s = eh.a, vFrac = eh.b;
+        lx = LID_L * s; ly = lerp(yLowerLid(s, open), yUpperLid(s, open), vFrac); lz = zScleraSurf(lx, ly) - 4;
+        const rrS = Math.sqrt(lx * lx + ly * ly) || 1;
+        ltx = -ly / rrS; lty = lx / rrS; ltz = 0;
+        if (lx * lx + ly * ly < R_IRIS * R_IRIS * 0.968) eAlpha = 0;
+        eCol = clampCol(eh.col - smoothstep(yUpperLid(s, open) - 110, yUpperLid(s, open), ly) * 4);
+        eAlpha *= smoothstep(0.08, 0.34, open);
+      } else {
+        // Thin luminous Saturn ring inside pupil (reflection of golden text)
+        const ang = eh.a + t * 0.14, tr = eh.b, Rx = pupR * (tr === 0 ? 0.78 : 1.12), ry = Rx * 0.24;
+        const exL = Rx * Math.cos(ang), eyL = ry * Math.sin(ang), tilt = -0.34, cT = Math.cos(tilt), sT = Math.sin(tilt);
+        lx = exL * cT - eyL * sT; ly = exL * sT + eyL * cT; lz = 12 + Math.sin(ang) * 30;
+        const tlx = -Rx * Math.sin(ang), tly = ry * Math.cos(ang);
+        ltx = tlx * cT - tly * sT; lty = tlx * sT + tly * cT;
+        eAdd = 1; ePg = 0; eCol = tr === 0 ? clampCol(14 + 3 * Math.sin(ang)) : 12; eGlow = 0.64;
+        eAlpha = smoothstep(0.06, 0.35, open);
+      }
+
+      const eLoc = clamp((erG - 0.12 * hash11(i * 17 + 3)) / 0.88, 0, 1), er = eLoc * eLoc * (3 - 2 * eLoc);
+      o.x[i] = txPos * (1 - er) + lx * er;
+      o.y[i] = tyPos * (1 - er) + (ly + 20) * er;
+      o.z[i] = zTun * (1 - er) + lz * er;
+      o.tx[i] = ttx * (1 - er) + ltx * er; o.ty[i] = tty * (1 - er) + lty * er; o.tz[i] = ltz * er;
+      o.size[i] = lerp(S.size0[i], eh.size, er); o.alpha[i] = lerp(S.alpha0[i] * tAlpha, eAlpha, er);
+
+      const useEye = er > (0.35 + 0.3 * hash11(i * 71 + 9));
+      if (useEye) {
+        o.txt[i] = eh.str; o.short[i] = eh.str; o.pg[i] = ePg; o.add[i] = eAdd; o.col[i] = eCol; o.glow[i] = eGlow;
+      } else {
+        o.txt[i] = S.str[i]; o.pg[i] = S.pg[i]; o.add[i] = S.add0[i];
+        o.col[i] = clampCol(S.col0[i] + 2 * Math.sin(t * 2 + S.p2[i])); o.glow[i] = 0.05;
+      }
+    }
+  }
+
+  // ---------------------------------------------------------------------------
+  // Camera choreography: one smooth camera per chapter (indices 0..7 = chapters 1..8)
+  // ---------------------------------------------------------------------------
+  function camScene(s, t) {
+    const c = { ex: 0, ey: 0, ez: 1400, tx: 0, ty: 0, tz: 0, roll: 0, focal: FOCAL, focus: 1500 };
+    if (s === 0) {
+      c.ez = 1190 + 1320 * Math.exp(-t * 0.32);
+      c.ex = -45 * (1 - smoothstep(0, 7, t)) + 18 * Math.sin(t * 0.23); c.ey = 20 + 10 * Math.sin(t * 0.31);
+      c.tx = 0; c.ty = 20; c.tz = 0; c.roll = 0.025 * Math.sin(t * 0.25); c.focus = c.ez - 10;
+    } else if (s === 1) {
+      c.ez = 1380 - 24 * (t - 8); c.ex = 30 * Math.sin(t * 0.16); c.ey = 320 - 2 * (t - 8);
+      c.tx = c.ex * 0.5; c.ty = 210; c.tz = -1500; c.roll = 0.018 * Math.sin(t * 0.21); c.focus = 2600;
+    } else if (s === 2) {
+      c.ez = 1300 - 10 * (t - 16); c.ex = 14 * Math.sin(t * 0.13); c.ey = 210;
+      c.tx = 0; c.ty = 235; c.tz = -1200; c.roll = 0.012 * Math.sin(t * 0.19); c.focus = 2520;
+    } else if (s === 3) {
+      const cz = codeCamZ4(t), zAhead = cz - 900;
+      c.ez = cz; c.ex = bendX4(cz - 250, t) * 0.5; c.ey = bendY4(cz - 250, t) * 0.5;
+      c.tx = bendX4(zAhead, t); c.ty = bendY4(zAhead, t); c.tz = zAhead; c.roll = 0.18 * Math.sin(t * 0.32); c.focus = 1400;
+    } else if (s === 4) {
+      c.ez = 1960 - 12 * (t - 32); c.ex = 30 * Math.sin(t * 0.17); c.ey = 22 * Math.cos(t * 0.14);
+      c.tx = 0; c.ty = 0; c.tz = 0; c.roll = 0.05 * Math.sin(t * 0.2); c.focus = c.ez;
+    } else if (s === 5) {
+      c.ez = 1760 - 12 * (t - 40); c.ex = 20 * Math.sin(t * 0.15); c.ey = 16 * Math.sin(t * 0.21);
+      c.tx = 0; c.ty = 5; c.tz = 0; c.roll = 0.02 * Math.sin(t * 0.17); c.focus = 1740;
+    } else if (s === 6) {
+      c.ez = 1460 - 10 * (t - 48); c.ex = 14 * Math.sin(t * 0.17); c.ey = 24 + 8 * Math.sin(t * 0.23);
+      c.tx = 0; c.ty = 30; c.tz = 0; c.roll = 0.015 * Math.sin(t * 0.18); c.focus = 2440;
+    } else {
+      const ezT = 1520 - 20 * (t - 56), er = eyeResolve8(t);
+      c.ez = lerp(ezT, 1290, er); c.ex = 18 * Math.sin(t * 0.2) * (1 - er); c.ey = 20 + 8 * Math.sin(t * 0.2) * (1 - er);
+      c.tx = 0; c.ty = 20; c.tz = 0; c.roll = 0.12 * Math.sin(t * 0.4) * (1 - er);
+      c.focus = lerp(1450, c.ez, er);
+    }
+    return c;
+  }
+
+  // ---------------------------------------------------------------------------
+  // Compile all 8 scenes into typed static arrays; global pool capacity = max count
+  // ---------------------------------------------------------------------------
+  let N_POOL = 12000;
+  const S_SCENES = new Array(8);
+  const BUILDERS = [buildCh1, buildCh2, buildCh3, buildCh4Code, buildCh5, buildCh6, buildCh7, buildCh8];
+
+  function compileAllScenes() {
+    const raw = [initCh1(), initCh2(), initCh3(), initCh4Code(), initCh5(), initCh6(), initCh7(), initCh8()];
+    const counts = raw.map(a => a.length);
+    let maxNat = 0;
+    for (const c of counts) if (c > maxNat) maxNat = c;
+    N_POOL = maxNat;
+    for (let k = 0; k < 8; k++) S_SCENES[k] = compileScene(raw[k], N_POOL);
+    ch8Eye = raw[7].map(it => it.eyeHome);
+    window.__sceneCounts = { counts, N: N_POOL };
+  }
+  compileAllScenes();
+  // Pre-warm Skia glyph strikes across all sizes, families and 12 angles so morph font switches never stall
+  (function warmGlyphStrikes() {
+    const g = makeCanvas(340, 96, true).ctx, words = CH4_CODE.concat(['light', 'the word is code', 'word', 'return', 'const']);
+    g.textAlign = 'center'; g.textBaseline = 'middle';
+    for (let s = 0; s < N_FS; s++) {
+      for (let f = 0; f < 2; f++) {
+        g.font = f === 1 ? MONO_FONTS[s] : SERIF_FONTS[s];
+        for (let a = 0; a < N_ANG; a++) {
+          g.setTransform(ANG_COS[a], ANG_SIN[a], -ANG_SIN[a], ANG_COS[a], 170, 48);
+          for (const w of words) g.fillText(w, 0, 0);
+        }
+      }
+    }
+    g.setTransform(1, 0, 0, 1, 0, 0);
+  })();
+
+  const M_DELAY = new Float32Array(N_POOL), SWAP_M = new Float32Array(N_POOL), HASH_A = new Float32Array(N_POOL), HASH_B = new Float32Array(N_POOL);
+  for (let i = 0; i < N_POOL; i++) {
+    HASH_A[i] = hash11(i * 3 + 101); HASH_B[i] = hash11(i * 7 + 917);
+    M_DELAY[i] = hash11(i * 13 + 55); SWAP_M[i] = 0.25 + 0.5 * hash11(i * 19 + 71);
+  }
+  const bufA = makeBuf(N_POOL), bufB = makeBuf(N_POOL), bufM = makeBuf(N_POOL);
+  function runSceneBuilder(s, t, o) {
+    const S = S_SCENES[s], n = S.count, N = N_POOL;
+    for (let i = 0; i < n; i++) {
+      o.x[i] = S.x0[i]; o.y[i] = S.y0[i]; o.z[i] = S.z0[i];
+      o.tx[i] = 1; o.ty[i] = 0; o.tz[i] = 0;
+      o.size[i] = S.size0[i]; o.alpha[i] = S.alpha0[i]; o.glow[i] = S.glow0[i];
+      o.col[i] = S.col0[i]; o.pg[i] = S.pg[i]; o.add[i] = S.add0[i]; o.hint[i] = S.hint[i];
+      o.txt[i] = S.str[i]; o.short[i] = S.short[i];
+    }
+    for (let i = n; i < N; i++) {
+      // Unused tail slots invisible, placed on wide halo so they flow outward/inward gracefully during morphs
+      const a = i * 2.399963229;
+      o.x[i] = Math.cos(a) * 2100; o.y[i] = Math.sin(a) * 1300; o.z[i] = -700 - (i % 800);
+      o.tx[i] = 1; o.ty[i] = 0; o.tz[i] = 0;
+      o.size[i] = 10; o.alpha[i] = 0; o.glow[i] = 0; o.col[i] = 12; o.pg[i] = 0; o.add[i] = 0; o.hint[i] = 1;
+      o.txt[i] = 'light'; o.short[i] = 'light';
+    }
+    BUILDERS[s](t, S, o);
+  }
+
+  const MORPH_SPECS = [
+    { twist: 1.5, amp: 280, surge: 850 },  // eye -> ocean through iris
+    { twist: 2.0, amp: 260, surge: 560 },  // ocean -> sunrise
+    { twist: 3.0, amp: 280, surge: 640 },  // sunrise -> code vortex
+    { twist: 1.2, amp: 360, surge: 700 },  // code -> blooming petals
+    { twist: 0.75, amp: 230, surge: 520 }, // petals -> seraphim
+    { twist: 0.5, amp: 330, surge: 760 },  // seraphim -> creation light
+    { twist: 2.5, amp: 250, surge: 300 }   // sacred heart -> inward spiral
+  ];
+
+  function blendScenes(A, B, m, bIdx, t, O) {
+    const spec = MORPH_SPECS[bIdx];
+    for (let i = 0; i < N_POOL; i++) {
+      const mmRaw = clamp((m - 0.24 * M_DELAY[i]) / 0.76, 0, 1), mi = smoother01(mmRaw), sw = Math.sin(PI * mi);
+      let x = A.x[i] + (B.x[i] - A.x[i]) * mi, y = A.y[i] + (B.y[i] - A.y[i]) * mi, z = A.z[i] + (B.z[i] - A.z[i]) * mi;
+      const cx = x, cy = y - 20, rH = Math.sqrt(cx * cx + cy * cy) || 1;
+      const twA = sw * spec.twist * (0.55 + 0.45 * (1 - Math.min(1, rH / 1900))), ct = Math.cos(twA), st = Math.sin(twA);
+      x = cx * ct - cy * st; y = 20 + cx * st + cy * ct;
+      const nx = Math.sin(y * 0.0043 + t * 0.7 + HASH_A[i] * 2) * Math.cos(z * 0.0031 - t * 0.5);
+      const ny = Math.sin(z * 0.0039 + t * 0.55 + HASH_B[i] * 2) * Math.cos(x * 0.0036 + t * 0.4);
+      x += nx * spec.amp * sw; y += ny * spec.amp * sw;
+      z += Math.sin(x * 0.0042 - t * 0.45) * Math.cos(y * 0.0033 + t * 0.6) * spec.amp * 0.55 * sw + sw * spec.surge * (HASH_B[i] - 0.3);
+
+      O.x[i] = x; O.y[i] = y; O.z[i] = z;
+      O.tx[i] = A.tx[i] + (B.tx[i] - A.tx[i]) * mi; O.ty[i] = A.ty[i] + (B.ty[i] - A.ty[i]) * mi; O.tz[i] = A.tz[i] + (B.tz[i] - A.tz[i]) * mi;
+      O.size[i] = A.size[i] + (B.size[i] - A.size[i]) * mi;
+      O.alpha[i] = A.alpha[i] + (B.alpha[i] - A.alpha[i]) * mi;
+      O.glow[i] = A.glow[i] + (B.glow[i] - A.glow[i]) * mi; // no global glow flood -> no white morph wash!
+      O.col[i] = clampCol(Math.round(A.col[i] * (1 - mi) + B.col[i] * mi));
+      const useB = m > SWAP_M[i];
+      O.pg[i] = useB ? B.pg[i] : A.pg[i]; O.add[i] = useB ? B.add[i] : A.add[i]; O.hint[i] = useB ? B.hint[i] : A.hint[i];
+      O.txt[i] = useB ? B.txt[i] : A.txt[i]; O.short[i] = useB ? B.short[i] : A.short[i];
+    }
+  }
+
+  // ---------------------------------------------------------------------------
+  // Palette assembly & render scratch buffers
+  // ---------------------------------------------------------------------------
+  const pPal0 = new Float32Array(72), pPal1 = new Float32Array(72), pPalG = new Float32Array(72);
+  const tA0 = new Float32Array(72), tB0 = new Float32Array(72), tA1 = new Float32Array(72), tB1 = new Float32Array(72);
+  const strPal0 = new Array(24), strPal1 = new Array(24), strPalG = new Array(24), b0Str = new Array(24), offStyles = new Array(72);
+  let curTime = 0, introSuppressSub = false;
+
+  function copyPalWithInk(s, g, out) {
+    const base = GROUP_PAL[s][g];
+    if (s !== 6) { for (let j = 0; j < 72; j++) out[j] = base[j]; }
+    else {
+      const m = inkMix7(curTime), tgt = g === 0 ? INK_RED_PAL : INK_GOLD_PAL;
+      for (let j = 0; j < 72; j++) out[j] = lerp(base[j], tgt[j], m);
+    }
+  }
+  function preparePalettes(sA, sB, m) {
+    copyPalWithInk(sA, 0, tA0); copyPalWithInk(sB, 0, tB0);
+    copyPalWithInk(sA, 1, tA1); copyPalWithInk(sB, 1, tB1);
+    for (let i = 0; i < 72; i++) {
+      pPal0[i] = lerp(tA0[i], tB0[i], m); pPal1[i] = lerp(tA1[i], tB1[i], m);
+      pPalG[i] = lerp(GLOW_PAL[sA][i], GLOW_PAL[sB][i], m);
+    }
+    for (let k = 0; k < 24; k++) {
+      strPal0[k] = rgbStr(pPal0[k * 3], pPal0[k * 3 + 1], pPal0[k * 3 + 2]);
+      strPal1[k] = rgbStr(pPal1[k * 3], pPal1[k * 3 + 1], pPal1[k * 3 + 2]);
+      strPalG[k] = rgbStr(pPalG[k * 3], pPalG[k * 3 + 1], pPalG[k * 3 + 2]);
+      b0Str[k] = rgbStr(lerp(pPalG[k * 3], 255, 0.25), lerp(pPalG[k * 3 + 1], 242, 0.25), lerp(pPalG[k * 3 + 2], 215, 0.25));
+      offStyles[k] = strPal0[k]; offStyles[24 + k] = strPal1[k]; offStyles[48 + k] = strPalG[k];
+    }
+  }
+
+  const dSX = new Float32Array(N_POOL), dSY = new Float32Array(N_POOL), dSizePx = new Float32Array(N_POOL);
+  const dIX = new Int32Array(N_POOL), dIY = new Int32Array(N_POOL);
+  const dSizeIdx = new Uint8Array(N_POOL), dCol = new Uint8Array(N_POOL), dAngIdx = new Uint8Array(N_POOL);
+  const dAlphaArr = new Float32Array(N_POOL), dOffKey = new Uint8Array(N_POOL);
+  const normOrder = new Int32Array(N_POOL), addOrder = new Int32Array(N_POOL);
+  const normStage = new Int32Array(N_POOL), normKey = new Uint16Array(N_POOL), addStage = new Int32Array(N_POOL);
+  const normCounts = new Int32Array(N_FS * 48 * 2 + 16), addCounts = new Int32Array(N_FS + 4);
+  const farList = new Int32Array(N_POOL), d1List = new Int32Array(N_POOL), d2List = new Int32Array(N_POOL), bList = new Int32Array(N_POOL);
+  const farOffIdx = new Uint8Array(N_POOL), d1OffIdx = new Uint8Array(N_POOL), d2OffIdx = new Uint8Array(N_POOL), bOffIdx = new Uint8Array(N_POOL);
+
+  function offBucketIdx(spPx, scale, szArr) {
+    const target = spPx * scale;
+    let best = 0, bd = 1e9;
+    for (let k = 0; k < szArr.length; k++) { const d = Math.abs(szArr[k] - target); if (d < bd) { bd = d; best = k; } }
+    return best;
+  }
+  function bloomBucketIdx(spPx) {
+    const target = clamp(spPx * 0.25 * 1.6, BM_SZ[0], BM_SZ[BM_SZ.length - 1]);
+    let best = 0, bd = 1e9;
+    for (let k = 0; k < BM_SZ.length; k++) { const d = Math.abs(BM_SZ[k] - target); if (d < bd) { bd = d; best = k; } }
+    return best;
+  }
+
+  // Multi-tap blur via drawImage on tiny buffers (no ctx.filter -> zero filter stalls)
+  const BLUR_OFF = [
+    [0, 0], [1, 0], [-1, 0], [0, 1], [0, -1], [0.7, 0.7], [-0.7, 0.7], [0.7, -0.7], [-0.7, -0.7],
+    [0.45, 0], [-0.45, 0], [0, 0.45], [0, -0.45]
+  ];
+  function tapBlur(dstCtx, dw, dh, srcCv, radPx) {
+    dstCtx.globalCompositeOperation = 'source-over'; dstCtx.globalAlpha = 1;
+    dstCtx.fillStyle = '#000000'; dstCtx.fillRect(0, 0, dw, dh);
+    dstCtx.globalCompositeOperation = 'lighter'; dstCtx.globalAlpha = 1 / BLUR_OFF.length;
+    for (let i = 0; i < BLUR_OFF.length; i++) dstCtx.drawImage(srcCv, BLUR_OFF[i][0] * radPx, BLUR_OFF[i][1] * radPx, dw, dh);
+    dstCtx.globalAlpha = 1; dstCtx.globalCompositeOperation = 'source-over';
+  }
+
+  const BLOOM_GAINS = [0.9, 0.78, 0.9, 0.95, 0.85, 0.92, 1.0, 0.84];
+  const BG_CENTER_Y = [520, 450, 790, 540, 540, 540, 532, 535];
+
+  // Interactive typographic HUD (only drawn in live mode, never in manualMode / ?render=1 / seekTo)
+  const HUD_LABELS = ['wake up', 'ocean', 'light', 'code', 'bloom', 'wings', 'I AM', 'you'];
+  function hudLabelX(k) { return 540 + k * 122; }
+  let hudUI = {
+    fade: 0, endFade: 0, lastMove: -1e9, cx: 960, cy: 540, sx: 960, sy: 540,
+    stirX: 960, stirY: 540, stir: 0, dragScrub: false, hidden: false, hover: ''
+  };
+  function fmtClock(sec) {
+    const s = Math.max(0, Math.floor(sec + 0.0001)), m = Math.floor(s / 60), r = s % 60;
+    return (m < 10 ? '0' + m : '' + m) + ':' + (r < 10 ? '0' + r : '' + r);
+  }
+  function hudHitKind(cx, cy) {
+    if (cy >= 8 && cy < 56) {
+      if (cx >= 24 && cx <= 165) return 'toggle';
+      for (let k = 0; k < 8; k++) if (Math.abs(cx - hudLabelX(k)) <= 56) return 'ch' + k;
+      if (cx >= 1515 && cx <= 1650) return 'mute';
+      if (cx >= 1680 && cx <= 1855) return 'fs';
+      return '';
+    }
+    if (cy >= 58 && cy <= 104 && cx >= 20 && cx <= 1900) return 'scrub';
+    return '';
+  }
+  function scrubXToTime(cx) { return clamp((cx - 40) / 1840, 0, 1) * DURATION; }
+  function liveSeek(sec, resumePlay) {
+    manualMode = false; introOverlay = false;
+    filmTime = clamp(sec, 0, resumePlay ? DURATION - 0.05 : DURATION);
+    if (resumePlay) { ensureLiveAudio(); playing = true; }
+    lastPerf = performance.now();
+    if (liveEnv && AC) reanchorAudio(filmTime);
+    renderFrame(filmTime);
+  }
+  function toggleFullscreen() {
+    try {
+      const doc = document;
+      if (doc.fullscreenElement) {
+        const p = doc.exitFullscreen(); if (p && p.catch) p.catch(function () {});
+      } else {
+        const el = doc.documentElement, fn = el.requestFullscreen || el.webkitRequestFullscreen;
+        if (fn) { const p = fn.call(el); if (p && p.catch) p.catch(function () {}); }
+      }
+    } catch (e) {}
+  }
+  function drawInteractiveHud(t) {
+    const now = performance.now();
+    const showEnd = t >= DURATION - 0.03 && !playing;
+    const want = !hudUI.hidden && (showEnd || !playing || hudUI.dragScrub || hudUI.cy < 130 || (now - hudUI.lastMove < 2800));
+    hudUI.fade += ((want ? 1 : 0) - hudUI.fade) * 0.16;
+    hudUI.endFade += ((showEnd ? 1 : 0) - hudUI.endFade) * 0.06;
+
+    if (hudUI.stir !== undefined) {
+      hudUI.sx += (hudUI.stirX - hudUI.sx) * 0.16; hudUI.sy += (hudUI.stirY - hudUI.sy) * 0.16;
+      const targetStir = (now - hudUI.lastMove < 1400 && hudUI.cy > 110) ? 1 : 0;
+      hudUI.stir += (targetStir - hudUI.stir) * 0.06;
+    }
+
+    if (hudUI.endFade > 0.01) {
+      sctx.setTransform(1, 0, 0, 1, 0, 0); sctx.globalCompositeOperation = 'source-over'; sctx.textAlign = 'center'; sctx.textBaseline = 'middle';
+      sctx.font = 'italic 48px Georgia, "Times New Roman", serif';
+      sctx.globalAlpha = hudUI.endFade * 0.7; sctx.fillStyle = '#120606'; sctx.fillText('play again', 960, 530);
+      sctx.globalAlpha = hudUI.endFade; sctx.fillStyle = '#fff4dc'; sctx.fillText('play again', 960, 528);
+      sctx.font = 'italic 23px Georgia, "Times New Roman", serif';
+      sctx.globalAlpha = hudUI.endFade * 0.88; sctx.fillStyle = '#ffd98a'; sctx.fillText('click anywhere', 960, 580);
+      sctx.globalAlpha = 1;
+    }
+    if (hudUI.fade < 0.01) return;
+
+    sctx.setTransform(1, 0, 0, 1, 0, 0); sctx.globalCompositeOperation = 'source-over'; sctx.textBaseline = 'middle';
+    const a = hudUI.fade;
+    function txt(str, x, y, font, col, align) {
+      sctx.font = font; sctx.textAlign = align || 'center';
+      sctx.globalAlpha = a * 0.72; sctx.fillStyle = '#050208'; sctx.fillText(str, x, y + 2);
+      sctx.globalAlpha = a; sctx.fillStyle = col; sctx.fillText(str, x, y);
+    }
+    const lblPlay = t >= DURATION - 0.03 ? 'play again' : (playing ? 'pause' : 'play');
+    txt(lblPlay, 38, 34, 'italic 24px Georgia, "Times New Roman", serif', hudUI.hover === 'toggle' ? '#ffffff' : '#ffd873', 'left');
+    txt(fmtClock(t) + ' / 01:04', 176, 34, '17px Menlo, monospace', 'rgba(255,244,228,0.88)', 'left');
+
+    const chNow = clamp(Math.floor(t / 8), 0, 7);
+    for (let k = 0; k < 8; k++) {
+      const isAct = k === chNow, hov = hudUI.hover === 'ch' + k;
+      txt(HUD_LABELS[k], hudLabelX(k), 34, (isAct ? 'bold ' : '') + 'italic 19px Georgia, "Times New Roman", serif',
+        hov ? '#ffffff' : (isAct ? '#ffd873' : 'rgba(255,242,225,0.68)'), 'center');
+    }
+    txt(audioMuted ? 'sound off' : 'sound on', 1582, 34, 'italic 19px Georgia, "Times New Roman", serif', hudUI.hover === 'mute' ? '#ffffff' : (audioMuted ? 'rgba(255,180,190,0.9)' : 'rgba(210,255,235,0.88)'), 'center');
+    txt('fullscreen', 1765, 34, 'italic 19px Georgia, "Times New Roman", serif', hudUI.hover === 'fs' ? '#ffffff' : 'rgba(255,242,225,0.72)', 'center');
+
+    // Scrubber drawn only with '.' glyph dots and an 'I' playhead glyph (no solid rectangles)
+    const prog = clamp(t / DURATION, 0, 1), litCount = Math.round(prog * 120);
+    sctx.font = '11px Menlo, monospace'; sctx.textAlign = 'center';
+    sctx.fillStyle = '#ffd873';
+    for (let j = 0; j < litCount; j++) { sctx.globalAlpha = a * 0.92; sctx.fillText('.', 40 + (j / 119) * 1840, 80); }
+    sctx.fillStyle = 'rgba(255,245,230,0.35)';
+    for (let j = litCount; j < 120; j++) { sctx.globalAlpha = a * 0.55; sctx.fillText('.', 40 + (j / 119) * 1840, 80); }
+    txt('I', 40 + prog * 1840, 80, 'italic 24px Georgia, "Times New Roman", serif', '#ffe89a', 'center');
+    txt('space play/pause     M sound     arrows seek     1-8 chapters     drag dots to scrub     move mouse to stir words     H hide controls',
+      960, 115, 'italic 15px Georgia, "Times New Roman", serif', 'rgba(255,235,200,0.62)', 'center');
+    sctx.globalAlpha = 1; sctx.textAlign = 'center';
+  }
+
+  function renderFrame(t) {
+    t = clamp(t, 0, DURATION);
+    curTime = t;
+    let sA = 0, sB = 0, m = 0, bIdx = 0, isMorph = false;
+    for (let b = 0; b < 7; b++) {
+      const T = (b + 1) * 8;
+      if (t >= T - 1.3 && t <= T + 1.3) { sA = b; sB = b + 1; bIdx = b; m = smoother01((t - (T - 1.3)) / 2.6); isMorph = true; break; }
+    }
+    if (!isMorph) { sA = clamp(Math.floor(t / 8), 0, 7); sB = sA; m = 0; }
+
+    runSceneBuilder(sA, t, bufA);
+    let cur;
+    if (isMorph) { runSceneBuilder(sB, t, bufB); blendScenes(bufA, bufB, m, bIdx, t, bufM); cur = bufM; }
+    else cur = bufA;
+
+    const cA = camScene(sA, t), cam = { ex: cA.ex, ey: cA.ey, ez: cA.ez, tx: cA.tx, ty: cA.ty, tz: cA.tz, roll: cA.roll, focal: cA.focal, focus: cA.focus };
+    if (isMorph) {
+      const cB = camScene(sB, t);
+      cam.ex = lerp(cA.ex, cB.ex, m); cam.ey = lerp(cA.ey, cB.ey, m); cam.ez = lerp(cA.ez, cB.ez, m);
+      cam.tx = lerp(cA.tx, cB.tx, m); cam.ty = lerp(cA.ty, cB.ty, m); cam.tz = lerp(cA.tz, cB.tz, m);
+      cam.roll = lerp(cA.roll, cB.roll, m); cam.focal = lerp(cA.focal, cB.focal, m); cam.focus = lerp(cA.focus, cB.focus, m);
+    }
+    const cb = computeCamBasis(cam);
+    const ex = cb.ex, ey = cb.ey, ez = cb.ez, FX = cb.fx, FY = cb.fy, FZ = cb.fz;
+    const RX = cb.rx, RY = cb.ry, RZ = cb.rz, UX = cb.ux, UY = cb.uy, UZ = cb.uz;
+    const focal = cb.focal;
+    preparePalettes(sA, sB, m);
+
+    const useMono = isMorph ? (sA === 3 ? m < 0.88 : (sB === 3 && m > 0.12)) : sA === 3;
+    const miIdx = useMono ? 1 : 0;
+    let nD1 = 0, nD2 = 0, nB = 0, nNorm = 0, nAdd = 0, nG0 = 0;
+    const flashA = (sA === 6 || sB === 6) ? flashEnv7(t) : 0;
+
+    const cX = cur.x, cY = cur.y, cZ = cur.z, cTX = cur.tx, cTY = cur.ty, cTZ = cur.tz;
+    const cSize = cur.size, cAlpha = cur.alpha, cCol = cur.col, cAdd = cur.add, cPg = cur.pg, cHint = cur.hint, cGlow = cur.glow;
+
+    for (let i = 0; i < N_POOL; i++) {
+      const al = cAlpha[i];
+      if (!(al > 0.03)) continue;
+      const dx = cX[i] - ex, dy = cY[i] - ey, dz = cZ[i] - ez;
+      const vz = dx * FX + dy * FY + dz * FZ;
+      if (vz < 24) continue;
+      const vx = dx * RX + dy * RY + dz * RZ, vy = dx * UX + dy * UY + dz * UZ, persp = focal / vz;
+      let sx = 960 + vx * persp, sy = 540 - vy * persp;
+      if (sx < -420 || sx > 2340 || sy < -340 || sy > 1420) continue;
+      if (!manualMode && hudUI.stir > 0.004) {
+        const ox = sx - hudUI.sx, oy = sy - hudUI.sy, r2 = ox * ox + oy * oy, R2 = 260 * 260;
+        if (r2 < R2 && r2 > 1) {
+          const f = (1 - r2 / R2) * (1 - r2 / R2) * hudUI.stir, r = Math.sqrt(r2), inv = 1 / r;
+          const push = 30 * f, swirl = 42 * f * Math.sin(r * 0.028 - t * 3.4);
+          sx += -oy * inv * swirl + ox * inv * push;
+          sy += ox * inv * swirl + oy * inv * push;
+        }
+      }
+      const spPx = cSize[i] * persp;
+      dSX[i] = sx; dSY[i] = sy; dIX[i] = Math.round(sx); dIY[i] = Math.round(sy); dSizePx[i] = spPx;
+
+      const tvx = cTX[i] * RX + cTY[i] * RY + cTZ[i] * RZ, tvy = cTX[i] * UX + cTY[i] * UY + cTZ[i] * UZ;
+      dAngIdx[i] = angleIndexFromTangent(tvx, tvy);
+
+      const hint = cHint[i], add = cAdd[i], nearFade = vz < 120 ? smoothstep(26, 120, vz) : 1;
+      if (cGlow[i] >= 0.55 && al > 0.12) bList[nB++] = i;
+
+      let dest = 0;
+      if (hint === 3) dest = 6; else if (hint === 2) dest = 5;
+      else if (spPx > 44) dest = 6; else if (spPx > (isMorph ? 9.4 : 11.0)) dest = 5;
+
+      if (dest !== 0) {
+        if (dest === 5) { d1List[nD1++] = i; d1OffIdx[i] = offBucketIdx(spPx, 1 / 3, D1_SZ); }
+        else { d2List[nD2++] = i; d2OffIdx[i] = offBucketIdx(spPx, 1 / 8, D2_SZ); }
+        dOffKey[i] = add ? (48 + cCol[i]) : (cPg[i] === 1 ? 24 + cCol[i] : cCol[i]);
+        dAlphaArr[i] = Math.min(1, al * nearFade * 0.92);
+      } else {
+        const sizeIdx = SIZE_LOOKUP[Math.min(100, Math.max(0, Math.round(spPx)))];
+        const alFar = al * nearFade * (spPx < 5.5 ? (0.32 + 0.68 * (spPx / 5.5)) : 1);
+        const colDraw = add ? clampCol(Math.round(cCol[i] * Math.min(1, alFar) * 0.9))
+                            : clampCol(Math.round(cCol[i] * (0.28 + 0.72 * Math.min(1, alFar))));
+        dSizeIdx[i] = sizeIdx; dCol[i] = colDraw;
+        if (add) addStage[nAdd++] = i;
+        else {
+          const g = cPg[i] === 1 ? 1 : 0, db = 47 - clamp(((vz - 50) * 0.0055) | 0, 0, 47);
+          normStage[nNorm] = i; normKey[nNorm] = g * (N_FS * 48) + sizeIdx * 48 + db; nNorm++;
+          if (g === 0) nG0++;
+        }
+      }
+    }
+
+    // Counting sorts (group 0 slice, group 1 slice, additive slice) -> size buckets & back-to-front depth
+    normCounts.fill(0);
+    for (let j = 0; j < nNorm; j++) normCounts[normKey[j]]++;
+    let sum = 0;
+    for (let k = 0; k < N_FS * 96 + 2; k++) { const c = normCounts[k]; normCounts[k] = sum; sum += c; }
+    for (let j = 0; j < nNorm; j++) { const k = normKey[j]; normOrder[normCounts[k]++] = normStage[j]; }
+
+    addCounts.fill(0);
+    for (let j = 0; j < nAdd; j++) addCounts[dSizeIdx[addStage[j]]]++;
+    sum = 0;
+    for (let k = 0; k < N_FS; k++) { const c = addCounts[k]; addCounts[k] = sum; sum += c; }
+    for (let j = 0; j < nAdd; j++) { const i = addStage[j]; addOrder[addCounts[dSizeIdx[i]]++] = i; }
+
+    const curTxt = cur.txt, curShort = cur.short, curAl = cur.alpha;
+    function drawOff(g, list, count, scale, fonts, sizesArr, offIdxArr) {
+      g.setTransform(1, 0, 0, 1, 0, 0); g.textAlign = 'center'; g.textBaseline = 'middle';
+      for (let s = 0; s < sizesArr.length; s++) {
+        g.font = fonts[s];
+        for (let j = 0; j < count; j++) {
+          const idx = list[j];
+          if (offIdxArr[idx] !== s) continue;
+          g.globalAlpha = dAlphaArr[idx]; g.fillStyle = offStyles[dOffKey[idx]];
+          g.fillText(curTxt[idx], dSX[idx] * scale, dSY[idx] * scale);
+        }
+      }
+      g.globalAlpha = 1;
+    }
+
+    // Scene assembly on offscreen accumulation canvas
+    sctx.setTransform(1, 0, 0, 1, 0, 0); sctx.globalAlpha = 1; sctx.globalCompositeOperation = 'source-over';
+    let inR = lerp(PAL_BG_IN[sA][0], PAL_BG_IN[sB][0], m), inG = lerp(PAL_BG_IN[sA][1], PAL_BG_IN[sB][1], m), inB = lerp(PAL_BG_IN[sA][2], PAL_BG_IN[sB][2], m);
+    let outR = lerp(PAL_BG_OUT[sA][0], PAL_BG_OUT[sB][0], m), outG = lerp(PAL_BG_OUT[sA][1], PAL_BG_OUT[sB][1], m), outB = lerp(PAL_BG_OUT[sA][2], PAL_BG_OUT[sB][2], m);
+    const inkB = (sA === 6 || sB === 6) ? inkMix7(t) * (sA === 6 ? 1 : (1 - m)) : 0;
+    if (inkB > 0) {
+      inR = lerp(inR, 48, inkB); inG = lerp(inG, 4, inkB); inB = lerp(inB, 13, inkB);
+      outR = lerp(outR, 11, inkB); outG = lerp(outG, 1, inkB); outB = lerp(outB, 3, inkB);
+    }
+    const burstLight = (sA === 6 || sB === 6) ? Math.exp(-Math.pow((t - 48.9) / 0.9, 2)) : 0;
+    if (burstLight > 0) {
+      inR = lerp(inR, 115, burstLight * 0.5); inG = lerp(inG, 85, burstLight * 0.5); inB = lerp(inB, 38, burstLight * 0.5);
+    }
+    const bgY = lerp(BG_CENTER_Y[sA], BG_CENTER_Y[sB], m);
+    const bgGrad = sctx.createRadialGradient(960, bgY, 30, 960, 540, 1240);
+    bgGrad.addColorStop(0, rgbStr(inR, inG, inB)); bgGrad.addColorStop(1, rgbStr(outR, outG, outB));
+    sctx.fillStyle = bgGrad; sctx.fillRect(0, 0, W, H);
+
+    // Sharp normal text (12 angle bins x 5 compact sizes; 6px bucket uses short word form)
+    const sharpFonts = useMono ? MONO_FONTS : SERIF_FONTS;
+    sctx.textAlign = 'center'; sctx.textBaseline = 'middle'; sctx.textRendering = 'optimizeSpeed';
+    function drawNormSlice(startJ, endJ, stylesTab) {
+      let curSz = -1;
+      for (let j = startJ; j < endJ; j++) {
+        const i = normOrder[j], sz = dSizeIdx[i];
+        if (sz !== curSz) { sctx.font = sharpFonts[sz]; curSz = sz; }
+        sctx.fillStyle = stylesTab[dCol[i]];
+        const ai = dAngIdx[i], co = ANG_COS[ai], sn = ANG_SIN[ai];
+        sctx.setTransform(co, sn, -sn, co, dIX[i], dIY[i]);
+        sctx.fillText(sz === 0 ? curShort[i] : curTxt[i], 0, 0);
+      }
+      sctx.setTransform(1, 0, 0, 1, 0, 0);
+    }
+    const orderArr = NORMAL_ORDER[isMorph ? (m < 0.5 ? sA : sB) : sA];
+    if (orderArr[0] === 0) { drawNormSlice(0, nG0, strPal0); drawNormSlice(nG0, nNorm, strPal1); }
+    else { drawNormSlice(nG0, nNorm, strPal1); drawNormSlice(0, nG0, strPal0); }
+
+    // Additive glow words
+    sctx.globalCompositeOperation = 'lighter';
+    let curAddSz = -1;
+    for (let j = 0; j < nAdd; j++) {
+      const i = addOrder[j], sz = dSizeIdx[i];
+      if (sz !== curAddSz) { sctx.font = sharpFonts[sz]; curAddSz = sz; }
+      sctx.fillStyle = strPalG[dCol[i]];
+      const ai = dAngIdx[i], co = ANG_COS[ai], sn = ANG_SIN[ai];
+      sctx.setTransform(co, sn, -sn, co, dIX[i], dIY[i]);
+      sctx.fillText(sz === 0 ? curShort[i] : curTxt[i], 0, 0);
+    }
+    sctx.setTransform(1, 0, 0, 1, 0, 0); sctx.globalCompositeOperation = 'source-over'; sctx.globalAlpha = 1;
+
+    // Defocused foreground / bokeh layers combined on small buffer then upscaled once
+    if (nD1 > 0 || nD2 > 0) {
+      const d1ctx = dof1C.ctx, d2ctx = dof2C.ctx;
+      d1ctx.globalCompositeOperation = 'source-over'; d1ctx.globalAlpha = 1; d1ctx.clearRect(0, 0, 640, 360);
+      drawOff(d1ctx, d1List, nD1, 1 / 3, D1_F[miIdx], D1_SZ, d1OffIdx);
+      d2ctx.globalCompositeOperation = 'source-over'; d2ctx.globalAlpha = 1; d2ctx.clearRect(0, 0, 240, 135);
+      drawOff(d2ctx, d2List, nD2, 1 / 8, D2_F[miIdx], D2_SZ, d2OffIdx);
+      if (nD2 > 0) { d1ctx.globalAlpha = 0.92; d1ctx.drawImage(dof2C.cv, 0, 0, 640, 360); d1ctx.globalAlpha = 1; }
+      sctx.globalAlpha = 0.95; sctx.drawImage(dof1C.cv, 0, 0, W, H);
+      sctx.globalAlpha = 1;
+    }
+
+    // Bloom source words (glow >= 0.55) on 480x270 -> multi-scale blur -> ONE additive upscale
+    const b0ctx = b0C.ctx;
+    b0ctx.globalCompositeOperation = 'source-over'; b0ctx.globalAlpha = 1; b0ctx.fillStyle = '#000000'; b0ctx.fillRect(0, 0, 480, 270);
+    b0ctx.globalCompositeOperation = 'lighter'; b0ctx.textAlign = 'center'; b0ctx.textBaseline = 'middle';
+    for (let j = 0; j < nB; j++) { const i = bList[j]; bOffIdx[i] = bloomBucketIdx(dSizePx[i]); }
+    const bmFonts = BM_F[miIdx];
+    for (let s = 0; s < BM_SZ.length; s++) {
+      b0ctx.font = bmFonts[s];
+      for (let j = 0; j < nB; j++) {
+        const i = bList[j];
+        if (bOffIdx[i] !== s) continue;
+        b0ctx.globalAlpha = clamp(curAl[i] * 0.36, 0, 0.62);
+        b0ctx.fillStyle = b0Str[cCol[i]];
+        const bt = curTxt[i];
+        b0ctx.fillText(bt.length > 10 ? curShort[i] : bt, dSX[i] * 0.25, dSY[i] * 0.25);
+      }
+    }
+    b0ctx.globalAlpha = 1; b0ctx.globalCompositeOperation = 'source-over';
+
+    tapBlur(b1C.ctx, 480, 270, b0C.cv, 2.8);
+    tapBlur(b2C.ctx, 160, 90, b1C.cv, 2.4);
+    tapBlur(b3C.ctx, 64, 36, b2C.cv, 1.6);
+    b0ctx.drawImage(b1C.cv, 0, 0);
+    b0ctx.globalCompositeOperation = 'lighter'; b0ctx.globalAlpha = 0.88; b0ctx.drawImage(b2C.cv, 0, 0, 480, 270);
+    b0ctx.globalAlpha = 0.78; b0ctx.drawImage(b3C.cv, 0, 0, 480, 270);
+    b0ctx.globalAlpha = 1; b0ctx.globalCompositeOperation = 'source-over';
+    const bloomGain = lerp(BLOOM_GAINS[sA], BLOOM_GAINS[sB], m) + burstLight * 1.1 + flashA * 2.4;
+    sctx.globalCompositeOperation = 'lighter';
+    sctx.globalAlpha = clamp(0.62 * bloomGain, 0, 1);
+    sctx.drawImage(b0C.cv, 0, 0, W, H);
+    sctx.globalCompositeOperation = 'source-over'; sctx.globalAlpha = 1;
+
+    const frameIdx = Math.floor(t * 60 + 0.5), gtIdx = ((frameIdx % 4) + 4) % 4;
+    sctx.drawImage(vigGrain[gtIdx], 0, 0);
+
+    if (flashA > 0.002) {
+      sctx.globalAlpha = Math.min(0.975, flashA); sctx.fillStyle = '#fffaf0'; sctx.fillRect(0, 0, W, H);
+      sctx.globalAlpha = 1;
+    }
+
+    // Ch6 floating huge crisp serif title (layered warm-gold halo via offsets, no shadowBlur)
+    const titleA = smoothstep(40.7, 42.0, t) * (1 - smoothstep(46.85, 47.8, t));
+    if (titleA > 0.003) {
+      sctx.font = '106px Georgia, "Times New Roman", serif';
+      try { sctx.letterSpacing = '13px'; } catch (e) {}
+      sctx.textAlign = 'center'; sctx.textBaseline = 'middle';
+      const ty = 536 + 5 * Math.sin(t * 0.85);
+      sctx.fillStyle = '#ffd06a'; sctx.globalAlpha = titleA * 0.28;
+      sctx.fillText('BE NOT AFRAID', 956, ty); sctx.fillText('BE NOT AFRAID', 964, ty);
+      sctx.fillText('BE NOT AFRAID', 960, ty - 4); sctx.fillText('BE NOT AFRAID', 960, ty + 4);
+      sctx.globalAlpha = titleA; sctx.fillStyle = '#fffaf0';
+      sctx.fillText('BE NOT AFRAID', 960, ty);
+      sctx.globalAlpha = 1;
+      try { sctx.letterSpacing = '0px'; } catch (e) {}
+    }
+
+    // Chapter subtitles (exact strings, centered white italic serif near bottom)
+    const subK = clamp(Math.floor(t / 8), 0, 7), subBase = subK * 8;
+    let subEnd = subBase + 7.15, subFade0 = subBase + 6.25;
+    if (subK === 6) { subEnd = 53.6; subFade0 = 52.7; }
+    if (subK === 7) { subEnd = 63.9; subFade0 = 63.3; }
+    const subA = smoothstep(subBase + 0.75, subBase + 1.7, t) * (1 - smoothstep(subFade0, subEnd, t));
+    if (subA > 0.003 && t >= subBase && !introSuppressSub) {
+      sctx.textAlign = 'center'; sctx.textBaseline = 'middle';
+      sctx.font = 'italic 26px Georgia, "Times New Roman", serif';
+      sctx.globalAlpha = subA * 0.6; sctx.fillStyle = '#060310'; sctx.fillText(SUBTITLES[subK], 960, 1016);
+      sctx.globalAlpha = subA; sctx.fillStyle = '#ffffff'; sctx.fillText(SUBTITLES[subK], 960, 1014);
+      sctx.globalAlpha = 1;
+    }
+
+    if (!manualMode && !introOverlay && !introSuppressSub) drawInteractiveHud(t);
+
+    vctx.setTransform(1, 0, 0, 1, 0, 0); vctx.globalAlpha = 1; vctx.globalCompositeOperation = 'source-over';
+    vctx.drawImage(scene.cv, 0, 0);
+    window.__lastStats = { t, sA, sB, m, nNorm, nAdd, nFar: 0, nD1, nD2, nB };
+    window.__framesRendered = (window.__framesRendered || 0) + 1;
+  }
+
+  // ===========================================================================
+  // SOUND — 100% procedural Web Audio (pads, sub drone, minor/dim arps, brass swells,
+  // formant-filtered choir & whispers on the 8 lines, crystalline bells, wind/water noise)
+  // Also renders deterministically offline to WAV for headless recording mux.
+  // ===========================================================================
+  function midiHz(m) { return 440 * Math.pow(2, (m - 69) / 12); }
+
+  const FORMANTS = {
+    a: [760, 1180, 2650, 1.0, 0.55, 0.2], o: [510, 890, 2360, 1.0, 0.5, 0.16],
+    u: [330, 800, 2250, 1.0, 0.42, 0.14], i: [290, 2240, 2880, 1.0, 0.62, 0.24],
+    e: [510, 1840, 2500, 1.0, 0.58, 0.2], ei: [450, 2050, 2660, 1.0, 0.6, 0.22],
+    uh: [620, 1240, 2380, 1.0, 0.5, 0.17], er: [490, 1410, 1910, 1.0, 0.5, 0.15],
+    ai: [720, 1320, 2650, 1.0, 0.64, 0.22]
+  };
+
+  const CHORD_PLAN = [
+    [0.0, 29, [53, 57, 60, 64], 520], [3.5, 29, [55, 59, 62, 67], 680],
+    [7.0, 36, [48, 55, 60, 64], 820], [10.6, 29, [53, 57, 60, 64, 67], 960],
+    [13.4, 31, [55, 59, 62, 67], 1250], [15.6, 29, [53, 57, 60, 64, 71], 1350],
+    [18.2, 31, [55, 59, 62, 67], 1500], [20.6, 36, [55, 60, 64, 71], 1350],
+    [22.5, 36, [48, 51, 55, 58], 820], [24.2, 36, [48, 55, 58, 63], 900],
+    [26.4, 38, [50, 53, 56, 59], 1050], [28.4, 30, [54, 57, 60, 63], 1250],
+    [30.2, 31, [55, 59, 62, 65], 1800], [31.8, 38, [57, 62, 66, 69], 2200],
+    [34.0, 38, [56, 64, 68, 71], 2300], [37.0, 38, [57, 62, 66, 73], 2100],
+    [39.8, 31, [55, 59, 62, 66], 1850], [42.2, 36, [48, 55, 60, 64, 71], 2100],
+    [45.0, 36, [62, 66, 69, 74], 2500], [47.4, 29, [41, 53, 57, 60, 65], 1800],
+    [50.0, 29, [53, 57, 60, 64, 69], 2100], [52.4, 29, [53, 57, 60, 64], 1600],
+    [54.6, 38, [50, 57, 60, 64], 980], [56.0, 38, [50, 57, 60, 64], 720],
+    [59.0, 29, [53, 57, 60, 64], 640], [61.4, 29, [53, 57, 60, 64, 67], 520]
+  ];
+
+  const VOCAL_LINES = [
+    { t: 1.85, syl: [{ v: 'ei', m: 69, d: 1.25, gap: 0.55, w: 0.55 }, { v: 'uh', m: 65, d: 1.2, gap: 0, w: 0.65 }] },
+    { t: 9.35, syl: [
+      { v: 'i', m: 72, d: 0.46, gap: 0.06, w: 0.4 }, { v: 'a', m: 74, d: 0.55, gap: 0.05, w: 0.36 },
+      { v: 'i', m: 76, d: 0.42, gap: 0.05, w: 0.35 }, { v: 'i', m: 79, d: 0.62, gap: 0.12, w: 0.34 },
+      { v: 'i', m: 76, d: 0.5, gap: 0.06, w: 0.38 }, { v: 'uh', m: 74, d: 0.38, gap: 0.05, w: 0.38 },
+      { v: 'er', m: 72, d: 1.35, gap: 0, w: 0.32 }
+    ] },
+    { t: 17.0, syl: [
+      { v: 'e', m: 65, d: 0.38, gap: 0.04, w: 0.34 }, { v: 'er', m: 69, d: 0.4, gap: 0.04, w: 0.32 },
+      { v: 'i', m: 72, d: 0.38, gap: 0.05, w: 0.3 }, { v: 'i', m: 74, d: 0.62, gap: 0.12, w: 0.32 },
+      { v: 'i', m: 72, d: 0.42, gap: 0.05, w: 0.33 }, { v: 'uh', m: 69, d: 0.4, gap: 0.06, w: 0.32 },
+      { v: 'er', m: 72, d: 0.85, gap: 0.12, w: 0.28 }, { v: 'o', m: 69, d: 0.65, gap: 0.08, w: 0.28 },
+      { v: 'i', m: 65, d: 1.35, gap: 0, w: 0.26 }
+    ] },
+    { t: 25.05, syl: [
+      { v: 'e', m: 72, d: 0.4, gap: 0.05, w: 0.55 }, { v: 'er', m: 75, d: 0.4, gap: 0.04, w: 0.54 },
+      { v: 'i', m: 78, d: 0.38, gap: 0.06, w: 0.52 }, { v: 'er', m: 75, d: 0.75, gap: 0.12, w: 0.5 },
+      { v: 'i', m: 74, d: 0.48, gap: 0.08, w: 0.55 }, { v: 'o', m: 72, d: 1.65, gap: 0, w: 0.62 }
+    ] },
+    { t: 33.1, syl: [{ v: 'u', m: 69, d: 1.3, gap: 0.28, w: 0.3 }, { v: 'o', m: 74, d: 1.35, gap: 0.35, w: 0.26 }, { v: 'u', m: 78, d: 2.9, gap: 0, w: 0.22 }] },
+    { t: 41.15, syl: [
+      { v: 'i', m: 76, d: 0.95, gap: 0.24, w: 0.32 }, { v: 'o', m: 72, d: 1.05, gap: 0.2, w: 0.36 },
+      { v: 'uh', m: 74, d: 0.58, gap: 0.12, w: 0.3 }, { v: 'ei', m: 79, d: 2.35, gap: 0, w: 0.22 }
+    ] },
+    { t: 49.35, syl: [
+      { v: 'ai', m: 65, d: 0.78, gap: 0.14, w: 0.28 }, { v: 'a', m: 69, d: 0.88, gap: 0.25, w: 0.24 },
+      { v: 'a', m: 72, d: 0.78, gap: 0.2, w: 0.26 }, { v: 'ai', m: 76, d: 0.85, gap: 0.12, w: 0.24 },
+      { v: 'a', m: 77, d: 2.3, gap: 0, w: 0.2 }
+    ] },
+    { t: 57.3, syl: [
+      { v: 'uh', m: 69, d: 0.62, gap: 0.14, w: 0.4 }, { v: 'o', m: 72, d: 1.05, gap: 0.22, w: 0.35 },
+      { v: 'i', m: 69, d: 0.72, gap: 0.16, w: 0.36 }, { v: 'u', m: 65, d: 2.35, gap: 0, w: 0.28 }
+    ] }
+  ];
+
+  const EVENTS = [];
+  function ev(e) { EVENTS.push(e); }
+
+  function buildScoreEvents() {
+    for (let i = 0; i < CHORD_PLAN.length; i++) {
+      const cp = CHORD_PLAN[i], t = cp[0], tNext = i + 1 < CHORD_PLAN.length ? CHORD_PLAN[i + 1][0] : 64;
+      const dur = Math.max(3.5, tNext - t + 2.4), isCode = t >= 22.5 && t < 31.5;
+      const padGain = t < 2 ? 0.075 : (isCode ? 0.075 : (t >= 47 && t < 55 ? 0.13 : 0.11));
+      ev({ t, type: 'pad', dur, notes: cp[2], gain: padGain, cut: cp[3], rel: t > 61 ? 2.2 : 2.8 });
+    }
+
+    const brassCues = [
+      [36.4, 4.8, [57, 62, 66, 69], 2100, 0.085], [39.6, 4.5, [55, 59, 62, 66], 2300, 0.1],
+      [42.2, 4.6, [48, 55, 60, 64], 2500, 0.12], [44.9, 4.4, [60, 64, 69, 74], 2800, 0.12],
+      [47.85, 4.6, [41, 53, 57, 60], 2600, 0.16], [50.6, 4.2, [53, 57, 60, 65], 2600, 0.13]
+    ];
+    for (const b of brassCues) ev({ t: b[0], type: 'brass', dur: b[1], notes: b[2], cut: b[3], gain: b[4] });
+
+    const choirBeds = [
+      [1.5, 5.5, [53, 60, 64, 69], 'a', 0.055], [9.0, 6.5, [53, 57, 60, 64], 'o', 0.06],
+      [16.8, 6.2, [53, 57, 64, 69], 'a', 0.07], [31.8, 7.8, [57, 62, 66, 69], 'a', 0.075],
+      [39.9, 7.6, [55, 59, 62, 67], 'o', 0.085], [42.5, 5.5, [48, 55, 64, 72], 'a', 0.075],
+      [47.9, 6.8, [53, 57, 60, 69], 'a', 0.11], [52.2, 3.2, [57, 60, 65, 69], 'a', 0.09],
+      [56.8, 5.6, [53, 57, 62, 65], 'o', 0.05], [61.2, 2.8, [53, 57, 60, 64], 'u', 0.04]
+    ];
+    for (const c of choirBeds) ev({ t: c[0], type: 'choir', dur: c[1], notes: c[2], vowel: c[3], gain: c[4] });
+
+    let stepT = 23.4, stepIdx = 0;
+    while (stepT < 32.4) {
+      const local = stepT - 23.4, dt = lerp(0.142, 0.118, clamp(local / 9, 0, 1));
+      const root = stepT < 26.2 ? 60 : (stepT < 28.2 ? 62 : (stepT < 30 ? 66 : 67));
+      const intervals = (stepT < 26.2 || stepT >= 30) ? [0, 3, 7, 10, 12, 7, 10, 3] : [0, 3, 6, 9, 12, 9, 6, 3];
+      const oct = (stepIdx % 16 >= 8) ? 12 : 0;
+      ev({ t: stepT, type: 'arp', midi: root + intervals[stepIdx % 8] + oct, dur: dt * 1.85, gain: 0.11, pan: Math.sin(stepIdx * 0.62) * 0.68, cut: 3400 + 1600 * Math.sin(local * 0.6), mode: 0 });
+      stepT += dt; stepIdx++;
+    }
+    const dLyd = [0, 2, 4, 6, 7, 9, 11, 12, 14, 16];
+    let bt = 32.0, bi = 0;
+    while (bt < 40.0) {
+      const m = 50 + 5 + dLyd[(bi * 3 + Math.floor(bi / 10)) % dLyd.length];
+      ev({ t: bt, type: 'arp', midi: m, dur: 0.85, gain: 0.075, pan: Math.sin(bi * 0.45) * 0.75, cut: 4200, mode: 1 });
+      bt += 0.235; bi++;
+    }
+
+    const fLydBells = [72, 76, 77, 79, 81, 83, 84, 88];
+    for (let t = 0.55; t < 21.8; t += 1.18) {
+      const m = fLydBells[Math.floor(t * 2.3) % fLydBells.length];
+      ev({ t: t + (t > 15.5 ? 0.15 : 0), type: 'bell', midi: m, freq: midiHz(m), dur: t > 15.5 ? 3.4 : 3.8, gain: t > 15.5 ? 0.075 : 0.06, pan: Math.sin(t * 1.7) * 0.6 });
+    }
+    [76, 79, 84, 88].forEach((m, k) => ev({ t: 3.1 + k * 0.22, type: 'bell', midi: m, freq: midiHz(m), dur: 3.6, gain: 0.075, pan: -0.4 + k * 0.27 }));
+    for (let t = 24.0; t < 31.6; t += 0.27) {
+      if (hash11(Math.floor(t * 100) + 3) < 0.55) continue;
+      const m = [84, 87, 90, 91, 96][Math.floor(t * 37) % 5];
+      ev({ t, type: 'bell', midi: m, freq: midiHz(m), dur: 0.55, gain: 0.032, pan: Math.sin(t * 11) * 0.8 });
+    }
+    for (let t = 32.1, k = 0; t < 39.8; t += 0.42, k++) {
+      const m = [74, 78, 81, 86, 85, 88, 90][k % 7];
+      ev({ t, type: 'bell', midi: m, freq: midiHz(m), dur: 2.8, gain: 0.05, pan: Math.sin(k * 0.9) * 0.8 });
+    }
+    [79, 84, 88, 91, 96, 88, 91, 96].forEach((m, k) => ev({ t: 40.2 + k * 0.85, type: 'bell', midi: m, freq: midiHz(m), dur: 4.2, gain: 0.058, pan: (k % 2 ? 0.5 : -0.5) }));
+    ev({ t: 47.95, type: 'bell', midi: 41, freq: midiHz(41), dur: 8.5, gain: 0.22, pan: 0 });
+    ev({ t: 48.05, type: 'bell', midi: 77, freq: midiHz(77), dur: 6.5, gain: 0.12, pan: -0.3 });
+    [77, 81, 84, 88, 93].forEach((m, k) => ev({ t: 48.25 + k * 0.17, type: 'bell', midi: m, freq: midiHz(m), dur: 4.5, gain: 0.08, pan: -0.5 + k * 0.25 }));
+    [84, 88, 91, 96, 100, 103].forEach((m, k) => ev({ t: 54.18 + k * 0.06, type: 'bell', midi: m, freq: midiHz(m), dur: 4.8, gain: 0.075, pan: -0.7 + k * 0.28 }));
+    [[56.6, 77], [58.1, 76], [59.7, 72], [61.4, 69], [62.6, 67]].forEach((pair, k) => {
+      ev({ t: pair[0], type: 'bell', midi: pair[1], freq: midiHz(pair[1]), dur: k === 4 ? 1.4 : 3.6, gain: 0.065, pan: (k % 2 ? 0.3 : -0.3) });
+    });
+
+    for (let li = 0; li < VOCAL_LINES.length; li++) {
+      const L = VOCAL_LINES[li]; let st = L.t;
+      for (let s = 0; s < L.syl.length; s++) {
+        const sy = L.syl[s], p = s % 2 === 0 ? -0.12 : 0.12;
+        ev({ t: st, type: 'syll', dur: sy.d, midi: sy.m, vowel: sy.v, wh: sy.w, gain: 1.0, pan: p });
+        if (sy.d > 1.1) ev({ t: st + 0.06, type: 'syll', dur: sy.d * 0.95, midi: sy.m - 12, vowel: sy.v, wh: sy.w * 0.6, gain: 0.48, pan: -0.1 });
+        st += sy.d + sy.gap;
+      }
+    }
+
+    const whooshes = [
+      [0.6, 2.8, 150, 620, 0.16], [6.4, 3.2, 180, 1900, 0.28], [13.5, 3.5, 240, 900, 0.12],
+      [22.4, 3.2, 700, 160, 0.22], [26.2, 2.2, 300, 1200, 0.14], [28.5, 2.2, 1200, 350, 0.14],
+      [30.7, 3.1, 140, 2200, 0.34], [38.6, 3.0, 260, 520, 0.15], [40.1, 3.6, 300, 980, 0.2],
+      [47.5, 3.2, 95, 3400, 0.5], [53.75, 1.6, 350, 4200, 0.32], [54.8, 2.4, 1600, 220, 0.24], [56.2, 4.2, 800, 180, 0.14]
+    ];
+    for (const w of whooshes) ev({ t: w[0], type: 'whoosh', dur: w[1], f0: w[2], f1: w[3], gain: w[4] });
+
+    let hb = 56.4, gap = 0.62;
+    while (hb < 63.2) {
+      ev({ t: hb, type: 'heart', gain: lerp(0.22, 0.13, (hb - 56) / 7.5) });
+      ev({ t: hb + gap * 0.27, type: 'heart', gain: 0.1 });
+      hb += gap; gap += 0.055;
+    }
+    EVENTS.sort((a, b) => a.t - b.t);
+  }
+  buildScoreEvents();
+
+  function sampleCurve(pts, t) {
+    if (t <= pts[0][0]) return pts[0][1];
+    for (let i = 0; i < pts.length - 1; i++) {
+      if (t <= pts[i + 1][0]) { const a = pts[i], b = pts[i + 1], u = smoothstep(a[0], b[0], t); return lerp(a[1], b[1], u); }
+    }
+    return pts[pts.length - 1][1];
+  }
+  const CURVE_SUB_GAIN = [[0, 0.18], [2, 0.32], [7, 0.3], [16, 0.32], [23.5, 0.42], [32, 0.3], [48, 0.5], [52, 0.34], [55.5, 0.28], [62.5, 0.2], [64, 0]];
+  const CURVE_SUB_MIDI = CHORD_PLAN.map(c => [c[0], c[1]]);
+  const CURVE_WIND_GAIN = [[0, 0.07], [4, 0.1], [7.5, 0.2], [12, 0.14], [16, 0.09], [24, 0.15], [31, 0.2], [33, 0.1], [41, 0.12], [47.8, 0.32], [50, 0.16], [54.3, 0.26], [56, 0.12], [63, 0.06], [64, 0]];
+  const CURVE_WIND_FREQ = [[0, 260], [6, 420], [9, 980], [14, 520], [24, 420], [31, 800], [32, 1250], [40, 460], [48, 1400], [50, 700], [54.2, 1900], [56, 420], [64, 220]];
+  const CURVE_WATER_GAIN = [[0, 0], [7.2, 0.02], [9.0, 0.2], [15.2, 0.18], [17.5, 0.11], [23, 0.06], [24.5, 0], [64, 0]];
+
+  function disconnectMany(nodes) { for (let i = 0; i < nodes.length; i++) { try { nodes[i].disconnect(); } catch (e) {} } }
+
+  function createSoundEnv(ctx, isOffline) {
+    const master = ctx.createGain(); master.gain.value = isOffline ? 0.85 : 0.0;
+    const comp = ctx.createDynamicsCompressor();
+    comp.threshold.value = -17; comp.knee.value = 16; comp.ratio.value = 3.4; comp.attack.value = 0.015; comp.release.value = 0.25;
+    const musicBus = ctx.createGain(); musicBus.gain.value = 0.9;
+    musicBus.connect(comp); comp.connect(master); master.connect(ctx.destination);
+
+    const revSec = 3.8, sr = ctx.sampleRate, revLen = Math.floor(sr * revSec), imp = ctx.createBuffer(2, revLen, sr);
+    const irRand = mulberry32(70707);
+    for (let ch = 0; ch < 2; ch++) {
+      const d = imp.getChannelData(ch); let lp = 0;
+      for (let i = 0; i < revLen; i++) {
+        const x = i / revLen, wn = irRand() * 2 - 1;
+        lp = lp * 0.62 + wn * 0.38;
+        const env = Math.pow(1 - x, 2.7) * (i < sr * 0.015 ? i / (sr * 0.015) : 1);
+        d[i] = (lp * 1.4 + wn * 0.25 * (1 - x)) * env;
+      }
+    }
+    const conv = ctx.createConvolver(); conv.buffer = imp;
+    const verbIn = ctx.createGain(), verbOut = ctx.createGain(); verbOut.gain.value = 0.85;
+    verbIn.connect(conv); conv.connect(verbOut); verbOut.connect(musicBus);
+
+    const delayIn = ctx.createGain(), delay = ctx.createDelay(1.0); delay.delayTime.value = 0.375;
+    const delayFb = ctx.createGain(); delayFb.gain.value = 0.34;
+    const delayLp = ctx.createBiquadFilter(); delayLp.type = 'lowpass'; delayLp.frequency.value = 3100;
+    const delayOut = ctx.createGain(); delayOut.gain.value = 0.42;
+    delayIn.connect(delay); delay.connect(delayLp); delayLp.connect(delayFb); delayFb.connect(delay);
+    delayLp.connect(delayOut); delayOut.connect(musicBus); delayOut.connect(verbIn);
+
+    const nLen = Math.floor(sr * 4), noiseBuf = ctx.createBuffer(2, nLen, sr), nR = mulberry32(12345);
+    for (let ch = 0; ch < 2; ch++) {
+      const d = noiseBuf.getChannelData(ch); let b0 = 0, b1 = 0, b2 = 0;
+      for (let i = 0; i < nLen; i++) {
+        const w = nR() * 2 - 1;
+        b0 = 0.99765 * b0 + w * 0.099046; b1 = 0.963 * b1 + w * 0.2965164; b2 = 0.57 * b2 + w * 1.0526913;
+        d[i] = (b0 + b1 + b2 + w * 0.1848) * 0.12;
+      }
+    }
+
+    const subOsc1 = ctx.createOscillator(); subOsc1.type = 'sine';
+    const subOsc2 = ctx.createOscillator(); subOsc2.type = 'triangle';
+    subOsc1.frequency.value = midiHz(29); subOsc2.frequency.value = midiHz(41);
+    const subLp = ctx.createBiquadFilter(); subLp.type = 'lowpass'; subLp.frequency.value = 190;
+    const subMix1 = ctx.createGain(); subMix1.gain.value = 0.75;
+    const subMix2 = ctx.createGain(); subMix2.gain.value = 0.24;
+    const subGain = ctx.createGain(); subGain.gain.value = 0;
+    subOsc1.connect(subMix1); subOsc2.connect(subMix2); subMix1.connect(subLp); subMix2.connect(subLp); subLp.connect(subGain); subGain.connect(musicBus);
+
+    const windSrc = ctx.createBufferSource(); windSrc.buffer = noiseBuf; windSrc.loop = true;
+    const windFilter = ctx.createBiquadFilter(); windFilter.type = 'bandpass'; windFilter.frequency.value = 400; windFilter.Q.value = 0.95;
+    const windGain = ctx.createGain(); windGain.gain.value = 0;
+    windSrc.connect(windFilter); windFilter.connect(windGain); windGain.connect(musicBus);
+
+    const waterSrc = ctx.createBufferSource(); waterSrc.buffer = noiseBuf; waterSrc.loop = true; waterSrc.loopStart = 0.5;
+    const waterFilter = ctx.createBiquadFilter(); waterFilter.type = 'lowpass'; waterFilter.frequency.value = 700; waterFilter.Q.value = 0.7;
+    const waterBP = ctx.createBiquadFilter(); waterBP.type = 'bandpass'; waterBP.frequency.value = 950; waterBP.Q.value = 0.8;
+    const waterGain = ctx.createGain(); waterGain.gain.value = 0;
+    waterSrc.connect(waterFilter); waterFilter.connect(waterGain); waterSrc.connect(waterBP); waterBP.connect(waterGain); waterGain.connect(musicBus);
+    const waterVerbSend = ctx.createGain(); waterVerbSend.gain.value = 0.35; waterGain.connect(waterVerbSend); waterVerbSend.connect(verbIn);
+    const waveLFO = ctx.createOscillator(); waveLFO.type = 'sine'; waveLFO.frequency.value = 0.14;
+    const waveLfoGain = ctx.createGain(); waveLfoGain.gain.value = 290;
+    waveLFO.connect(waveLfoGain); waveLfoGain.connect(waterFilter.frequency);
+
+    return {
+      ctx, isOffline, master, musicBus, verbIn, delayIn, noiseBuf,
+      subOsc1, subOsc2, subGain, windFilter, windGain, waterGain, waterFilter,
+      startContinuous(t0) { subOsc1.start(t0); subOsc2.start(t0); windSrc.start(t0); waterSrc.start(t0); waveLFO.start(t0); }
+    };
+  }
+
+  function contValuesAt(t) {
+    const f = midiHz(sampleCurve(CURVE_SUB_MIDI, t));
+    return {
+      subF1: f, subF2: f * 2, subG: sampleCurve(CURVE_SUB_GAIN, t) * 0.55,
+      windG: sampleCurve(CURVE_WIND_GAIN, t) * 0.42, windF: sampleCurve(CURVE_WIND_FREQ, t),
+      waterG: sampleCurve(CURVE_WATER_GAIN, t) * 0.5
+    };
+  }
+  function updateContinuousLive(env, t, activeGain) {
+    const now = env.ctx.currentTime, cv = contValuesAt(t), k = activeGain;
+    env.subOsc1.frequency.setTargetAtTime(cv.subF1, now, 0.22);
+    env.subOsc2.frequency.setTargetAtTime(cv.subF2, now, 0.22);
+    env.subGain.gain.setTargetAtTime(cv.subG * k, now, 0.2);
+    env.windGain.gain.setTargetAtTime(cv.windG * k, now, 0.25);
+    env.windFilter.frequency.setTargetAtTime(cv.windF, now, 0.3);
+    env.waterGain.gain.setTargetAtTime(cv.waterG * k, now, 0.3);
+  }
+  function scheduleContinuousOffline(env) {
+    const step = 0.125;
+    env.subOsc1.frequency.setValueAtTime(contValuesAt(0).subF1, 0);
+    env.subOsc2.frequency.setValueAtTime(contValuesAt(0).subF2, 0);
+    for (let t = step; t <= 64; t += step) {
+      const cv = contValuesAt(t);
+      env.subOsc1.frequency.linearRampToValueAtTime(cv.subF1, t);
+      env.subOsc2.frequency.linearRampToValueAtTime(cv.subF2, t);
+      env.subGain.gain.linearRampToValueAtTime(cv.subG, t);
+      env.windGain.gain.setValueAtTime(cv.windG, t); env.windGain.gain.linearRampToValueAtTime(cv.windG, Math.min(64, t + 0.001));
+      env.windFilter.frequency.linearRampToValueAtTime(cv.windF, t);
+      env.waterGain.gain.linearRampToValueAtTime(cv.waterG, t);
+    }
+    env.master.gain.setValueAtTime(0, 0); env.master.gain.linearRampToValueAtTime(0.85, 0.55);
+    env.master.gain.setValueAtTime(0.85, 62.5); env.master.gain.linearRampToValueAtTime(0.0001, 64);
+  }
+
+  function makeFormantBank(ctx, srcNode, vowel) {
+    const fm = FORMANTS[vowel] || FORMANTS.a, out = ctx.createGain(), freqs = [fm[0], fm[1], fm[2]], gains = [fm[3], fm[4], fm[5]], qs = [5.5, 7.5, 8.5], nodes = [out];
+    for (let i = 0; i < 3; i++) {
+      const bp = ctx.createBiquadFilter(); bp.type = 'bandpass'; bp.frequency.value = freqs[i]; bp.Q.value = qs[i];
+      const bg = ctx.createGain(); bg.gain.value = gains[i];
+      srcNode.connect(bp); bp.connect(bg); bg.connect(out); nodes.push(bp, bg);
+    }
+    return { out, nodes };
+  }
+
+  function schedulePad(env, e, when) {
+    const ctx = env.ctx, dur = e.dur, rel = e.rel || 2.6;
+    const lp = ctx.createBiquadFilter(); lp.type = 'lowpass'; lp.Q.value = 0.85;
+    lp.frequency.setValueAtTime(Math.max(120, e.cut * 0.45), when);
+    lp.frequency.linearRampToValueAtTime(e.cut, when + dur * 0.42);
+    lp.frequency.linearRampToValueAtTime(Math.max(140, e.cut * 0.55), when + dur + rel);
+    const bus = ctx.createGain();
+    bus.gain.setValueAtTime(0.0001, when); bus.gain.linearRampToValueAtTime(e.gain, when + Math.min(2.4, dur * 0.36));
+    bus.gain.setValueAtTime(e.gain, when + dur * 0.78); bus.gain.linearRampToValueAtTime(0.0001, when + dur + rel);
+    lp.connect(bus); bus.connect(env.musicBus);
+    const vs = ctx.createGain(); vs.gain.value = 0.5; bus.connect(vs); vs.connect(env.verbIn);
+    const nodes = [lp, bus, vs]; let lastOsc = null;
+    for (let n = 0; n < e.notes.length; n++) {
+      const hz = midiHz(e.notes[n]);
+      for (let d = 0; d < 2; d++) {
+        const osc = ctx.createOscillator(); osc.type = 'sawtooth'; osc.frequency.value = hz; osc.detune.value = d === 0 ? -8 : 8;
+        const og = ctx.createGain(); og.gain.value = 0.55 / e.notes.length;
+        const pn = ctx.createStereoPanner ? ctx.createStereoPanner() : null;
+        if (pn) { pn.pan.value = (n % 2 === 0 ? -0.35 : 0.35) + (d === 0 ? -0.12 : 0.12); osc.connect(og); og.connect(pn); pn.connect(lp); nodes.push(pn); }
+        else { osc.connect(og); og.connect(lp); }
+        osc.start(when); osc.stop(when + dur + rel + 0.1); nodes.push(osc, og); lastOsc = osc;
+      }
+    }
+    if (lastOsc) lastOsc.onended = function () { disconnectMany(nodes); };
+  }
+
+  function scheduleBrass(env, e, when) {
+    const ctx = env.ctx, dur = e.dur;
+    const lp = ctx.createBiquadFilter(); lp.type = 'lowpass'; lp.Q.value = 1.1;
+    lp.frequency.setValueAtTime(210, when); lp.frequency.exponentialRampToValueAtTime(e.cut || 2400, when + dur * 0.46);
+    lp.frequency.exponentialRampToValueAtTime(380, when + dur + 1.1);
+    const bus = ctx.createGain(); bus.gain.setValueAtTime(0.0001, when);
+    bus.gain.linearRampToValueAtTime(e.gain, when + dur * 0.45); bus.gain.linearRampToValueAtTime(0.0001, when + dur + 1.2);
+    lp.connect(bus); bus.connect(env.musicBus);
+    const vs = ctx.createGain(); vs.gain.value = 0.75; bus.connect(vs); vs.connect(env.verbIn);
+    const nodes = [lp, bus, vs]; let lastOsc = null;
+    for (let n = 0; n < e.notes.length; n++) {
+      const hz = midiHz(e.notes[n]);
+      for (const dt of [-7, 0, 7]) {
+        const osc = ctx.createOscillator(); osc.type = 'sawtooth'; osc.frequency.value = hz; osc.detune.value = dt;
+        const og = ctx.createGain(); og.gain.value = 0.34 / e.notes.length;
+        osc.connect(og); og.connect(lp); osc.start(when); osc.stop(when + dur + 1.3);
+        nodes.push(osc, og); lastOsc = osc;
+      }
+    }
+    if (lastOsc) lastOsc.onended = function () { disconnectMany(nodes); };
+  }
+
+  function scheduleArp(env, e, when) {
+    const ctx = env.ctx, dur = e.dur, osc = ctx.createOscillator();
+    osc.type = e.mode === 0 ? 'sawtooth' : 'triangle'; osc.frequency.setValueAtTime(midiHz(e.midi), when);
+    const lp = ctx.createBiquadFilter(); lp.type = 'lowpass'; lp.Q.value = e.mode === 0 ? 4.5 : 2.0;
+    lp.frequency.setValueAtTime(e.cut || 3000, when); lp.frequency.exponentialRampToValueAtTime(260, when + Math.min(dur, 0.24));
+    const g = ctx.createGain(); g.gain.setValueAtTime(0.0001, when); g.gain.linearRampToValueAtTime(e.gain, when + 0.007); g.gain.exponentialRampToValueAtTime(0.0001, when + dur);
+    const pn = ctx.createStereoPanner ? ctx.createStereoPanner() : null;
+    osc.connect(lp); lp.connect(g);
+    if (pn) { pn.pan.value = e.pan || 0; g.connect(pn); pn.connect(env.musicBus); } else g.connect(env.musicBus);
+    const ds = ctx.createGain(); ds.gain.value = e.mode === 0 ? 0.42 : 0.28; g.connect(ds); ds.connect(env.delayIn);
+    const vs = ctx.createGain(); vs.gain.value = 0.22; g.connect(vs); vs.connect(env.verbIn);
+    const nodes = [osc, lp, g, ds, vs]; if (pn) nodes.push(pn);
+    osc.start(when); osc.stop(when + dur + 0.05); osc.onended = function () { disconnectMany(nodes); };
+  }
+
+  function scheduleBell(env, e, when) {
+    const ctx = env.ctx, dur = e.dur, f = e.freq, g = ctx.createGain();
+    g.gain.setValueAtTime(0.0001, when); g.gain.linearRampToValueAtTime(e.gain, when + 0.006); g.gain.exponentialRampToValueAtTime(0.0001, when + dur);
+    const car = ctx.createOscillator(); car.type = 'sine'; car.frequency.value = f;
+    const mod = ctx.createOscillator(); mod.type = 'sine'; mod.frequency.value = f * 2.76;
+    const modG = ctx.createGain(); modG.gain.setValueAtTime(f * (f < 120 ? 1.2 : 1.9), when); modG.gain.exponentialRampToValueAtTime(1, when + Math.min(1.4, dur * 0.4));
+    mod.connect(modG); modG.connect(car.frequency); car.connect(g);
+    const o2 = ctx.createOscillator(); o2.type = 'sine'; o2.frequency.value = f * 2;
+    const o2g = ctx.createGain(); o2g.gain.setValueAtTime(e.gain * 0.3, when); o2g.gain.exponentialRampToValueAtTime(0.0001, when + dur * 0.45);
+    o2.connect(o2g); o2g.connect(g);
+    const pn = ctx.createStereoPanner ? ctx.createStereoPanner() : null;
+    if (pn) { pn.pan.value = e.pan || 0; g.connect(pn); pn.connect(env.musicBus); } else g.connect(env.musicBus);
+    const ds = ctx.createGain(); ds.gain.value = 0.5; g.connect(ds); ds.connect(env.delayIn);
+    const vs = ctx.createGain(); vs.gain.value = 0.8; g.connect(vs); vs.connect(env.verbIn);
+    const nodes = [car, mod, modG, o2, o2g, g, ds, vs]; if (pn) nodes.push(pn);
+    car.start(when); mod.start(when); o2.start(when);
+    car.stop(when + dur + 0.1); mod.stop(when + dur + 0.1); o2.stop(when + dur + 0.1);
+    car.onended = function () { disconnectMany(nodes); };
+  }
+
+  function scheduleSyll(env, e, when) {
+    const ctx = env.ctx, dur = e.dur, wh = e.wh === undefined ? 0.35 : e.wh, hz = midiHz(e.midi), srcMix = ctx.createGain(), nodes = [srcMix], oscs = [];
+    for (let i = 0; i < 3; i++) {
+      const osc = ctx.createOscillator(); osc.type = 'sawtooth';
+      osc.frequency.setValueAtTime(hz * 0.965, when); osc.frequency.linearRampToValueAtTime(hz, when + Math.min(0.12, dur * 0.3));
+      osc.detune.value = [-7, 0, 7][i];
+      const og = ctx.createGain(); og.gain.value = [0.24, 0.32, 0.24][i] * (1 - wh * 0.45) * e.gain;
+      osc.connect(og); og.connect(srcMix); osc.start(when); oscs.push(osc); nodes.push(osc, og);
+    }
+    const vib = ctx.createOscillator(); vib.type = 'sine'; vib.frequency.value = 5.3;
+    const vibG = ctx.createGain(); vibG.gain.setValueAtTime(0, when); vibG.gain.linearRampToValueAtTime(hz * 0.007, when + Math.min(0.4, dur * 0.5));
+    vib.connect(vibG); for (const osc of oscs) vibG.connect(osc.frequency);
+    vib.start(when); vib.stop(when + dur + 0.85); nodes.push(vib, vibG);
+
+    const ns = ctx.createBufferSource(); ns.buffer = env.noiseBuf; ns.loop = true;
+    const bf = ctx.createBiquadFilter(); bf.type = 'bandpass'; bf.Q.value = 1.4; bf.frequency.value = (FORMANTS[e.vowel] || FORMANTS.a)[1];
+    const bg = ctx.createGain(); bg.gain.value = wh * 0.75;
+    ns.connect(bf); bf.connect(bg); bg.connect(srcMix);
+    ns.start(when, (when * 0.37) % 2.0); ns.stop(when + dur + 0.85); nodes.push(ns, bf, bg);
+
+    const fb = makeFormantBank(ctx, srcMix, e.vowel), lp = ctx.createBiquadFilter(); lp.type = 'lowpass'; lp.frequency.value = 3800; lp.Q.value = 0.5;
+    const vg = ctx.createGain(), att = Math.min(0.2, dur * 0.35), peak = 0.95 * e.gain;
+    vg.gain.setValueAtTime(0.0001, when); vg.gain.linearRampToValueAtTime(peak, when + att);
+    vg.gain.linearRampToValueAtTime(peak * 0.85, when + dur); vg.gain.exponentialRampToValueAtTime(0.0001, when + dur + 0.5);
+    fb.out.connect(lp); lp.connect(vg);
+    const pn = ctx.createStereoPanner ? ctx.createStereoPanner() : null;
+    if (pn) { pn.pan.value = e.pan || 0; vg.connect(pn); pn.connect(env.musicBus); } else vg.connect(env.musicBus);
+    const vs = ctx.createGain(); vs.gain.value = 1.1; vg.connect(vs); vs.connect(env.verbIn);
+    const ds = ctx.createGain(); ds.gain.value = 0.35; vg.connect(ds); ds.connect(env.delayIn);
+    for (const nd of fb.nodes) nodes.push(nd); nodes.push(lp, vg, vs, ds); if (pn) nodes.push(pn);
+    for (const osc of oscs) osc.stop(when + dur + 0.85);
+    oscs[0].onended = function () { disconnectMany(nodes); };
+  }
+
+  function scheduleChoir(env, e, when) {
+    const ctx = env.ctx, dur = e.dur, srcMix = ctx.createGain(), nodes = [srcMix];
+    let lastOsc = null;
+    for (let n = 0; n < e.notes.length; n++) {
+      const hz = midiHz(e.notes[n]);
+      for (let d = 0; d < 2; d++) {
+        const osc = ctx.createOscillator(); osc.type = 'sawtooth'; osc.frequency.value = hz; osc.detune.value = d === 0 ? -11 : 11;
+        const og = ctx.createGain(); og.gain.value = 0.26 / e.notes.length;
+        osc.connect(og); og.connect(srcMix); osc.start(when); osc.stop(when + dur + 2.4);
+        nodes.push(osc, og); lastOsc = osc;
+      }
+    }
+    const fb = makeFormantBank(ctx, srcMix, e.vowel || 'a'), lp = ctx.createBiquadFilter(); lp.type = 'lowpass'; lp.frequency.value = 2800;
+    const g = ctx.createGain();
+    g.gain.setValueAtTime(0.0001, when); g.gain.linearRampToValueAtTime(e.gain * 2.2, when + Math.min(1.8, dur * 0.35)); g.gain.linearRampToValueAtTime(0.0001, when + dur + 2.3);
+    fb.out.connect(lp); lp.connect(g); g.connect(env.musicBus);
+    const vs = ctx.createGain(); vs.gain.value = 1.4; g.connect(vs); vs.connect(env.verbIn);
+    for (const nd of fb.nodes) nodes.push(nd); nodes.push(lp, g, vs);
+    if (lastOsc) lastOsc.onended = function () { disconnectMany(nodes); };
+  }
+
+  function scheduleWhoosh(env, e, when) {
+    const ctx = env.ctx, dur = e.dur, ns = ctx.createBufferSource(); ns.buffer = env.noiseBuf; ns.loop = true;
+    const bp = ctx.createBiquadFilter(); bp.type = 'bandpass'; bp.Q.value = 1.1;
+    bp.frequency.setValueAtTime(Math.max(40, e.f0), when); bp.frequency.exponentialRampToValueAtTime(Math.max(40, e.f1), when + dur);
+    const g = ctx.createGain(); g.gain.setValueAtTime(0.0001, when); g.gain.linearRampToValueAtTime(e.gain, when + dur * 0.45); g.gain.linearRampToValueAtTime(0.0001, when + dur);
+    const pn = ctx.createStereoPanner ? ctx.createStereoPanner() : null;
+    ns.connect(bp); bp.connect(g);
+    if (pn) { pn.pan.setValueAtTime(-0.55, when); pn.pan.linearRampToValueAtTime(0.55, when + dur); g.connect(pn); pn.connect(env.musicBus); } else g.connect(env.musicBus);
+    const vs = ctx.createGain(); vs.gain.value = 0.5; g.connect(vs); vs.connect(env.verbIn);
+    const nodes = [ns, bp, g, vs]; if (pn) nodes.push(pn);
+    ns.start(when, (when * 0.23) % 2.5); ns.stop(when + dur + 0.05); ns.onended = function () { disconnectMany(nodes); };
+  }
+
+  function scheduleHeart(env, e, when) {
+    const ctx = env.ctx, osc = ctx.createOscillator(), g = ctx.createGain();
+    osc.type = 'sine'; osc.frequency.setValueAtTime(78, when); osc.frequency.exponentialRampToValueAtTime(38, when + 0.19);
+    g.gain.setValueAtTime(0.0001, when); g.gain.linearRampToValueAtTime(e.gain, when + 0.014); g.gain.exponentialRampToValueAtTime(0.0001, when + 0.42);
+    osc.connect(g); g.connect(env.musicBus); osc.start(when); osc.stop(when + 0.48);
+    osc.onended = function () { disconnectMany([osc, g]); };
+  }
+
+  function scheduleOne(env, e, when) {
+    if (!env.isOffline && when < env.ctx.currentTime) when = env.ctx.currentTime + 0.005;
+    if (when < 0) when = 0;
+    if (e.type === 'pad') schedulePad(env, e, when);
+    else if (e.type === 'brass') scheduleBrass(env, e, when);
+    else if (e.type === 'arp') scheduleArp(env, e, when);
+    else if (e.type === 'bell') scheduleBell(env, e, when);
+    else if (e.type === 'syll') scheduleSyll(env, e, when);
+    else if (e.type === 'choir') scheduleChoir(env, e, when);
+    else if (e.type === 'whoosh') scheduleWhoosh(env, e, when);
+    else if (e.type === 'heart') scheduleHeart(env, e, when);
+  }
+
+  function encodeWavBase64(buffer) {
+    const numCh = 2, sr = buffer.sampleRate, len = buffer.length, bytes = 44 + len * numCh * 2, ab = new ArrayBuffer(bytes), dv = new DataView(ab), u8 = new Uint8Array(ab);
+    function wstr(off, s) { for (let i = 0; i < s.length; i++) u8[off + i] = s.charCodeAt(i); }
+    wstr(0, 'RIFF'); dv.setUint32(4, bytes - 8, true); wstr(8, 'WAVE');
+    wstr(12, 'fmt '); dv.setUint32(16, 16, true); dv.setUint16(20, 1, true); dv.setUint16(22, numCh, true);
+    dv.setUint32(24, sr, true); dv.setUint32(28, sr * numCh * 2, true); dv.setUint16(32, numCh * 2, true); dv.setUint16(34, 16, true);
+    wstr(36, 'data'); dv.setUint32(40, len * numCh * 2, true);
+    const ch0 = buffer.getChannelData(0), ch1 = buffer.getChannelData(1); let off = 44;
+    for (let i = 0; i < len; i++) {
+      const s0 = Math.max(-1, Math.min(1, ch0[i])), s1 = Math.max(-1, Math.min(1, ch1[i]));
+      dv.setInt16(off, s0 < 0 ? s0 * 0x8000 : s0 * 0x7FFF, true); off += 2;
+      dv.setInt16(off, s1 < 0 ? s1 * 0x8000 : s1 * 0x7FFF, true); off += 2;
+    }
+    let bin = '';
+    for (let i = 0; i < u8.length; i += 0x8000) bin += String.fromCharCode.apply(null, u8.subarray(i, Math.min(u8.length, i + 0x8000)));
+    return btoa(bin);
+  }
+
+  window.renderAudioWAV = function (sampleRate) {
+    sampleRate = sampleRate || 48000;
+    const OAC = window.OfflineAudioContext || window.webkitOfflineAudioContext, octx = new OAC(2, Math.ceil(sampleRate * DURATION), sampleRate), env = createSoundEnv(octx, true);
+    env.startContinuous(0); scheduleContinuousOffline(env);
+    for (let i = 0; i < EVENTS.length; i++) scheduleOne(env, EVENTS[i], Math.max(0, EVENTS[i].t));
+    return octx.startRendering().then(function (buf) { return encodeWavBase64(buf); });
+  };
+
+  // ---------------------------------------------------------------------------
+  // Live audio state, real-time playback clock & deterministic window.seekTo API
+  // ---------------------------------------------------------------------------
+  window.duration = DURATION;
+  let AC = null, liveEnv = null, audioMuted = false, evCursor = 0, anchorFilm = 0, anchorAC = 0;
+  let filmTime = 0, playing = false, manualMode = false, introOverlay = true, introClock = 0, lastPerf = performance.now();
+
+  function lowerBoundEvent(t) {
+    let lo = 0, hi = EVENTS.length;
+    while (lo < hi) { const m = (lo + hi) >> 1; if (EVENTS[m].t < t) lo = m + 1; else hi = m; }
+    return lo;
+  }
+  function ensureLiveAudio() {
+    if (liveEnv && AC) { if (AC.state === 'suspended') AC.resume(); return; }
+    const Ctor = window.AudioContext || window.webkitAudioContext;
+    if (!Ctor) return;
+    AC = new Ctor();
+    liveEnv = createSoundEnv(AC, false);
+    liveEnv.startContinuous(AC.currentTime + 0.02);
+    anchorFilm = filmTime; anchorAC = AC.currentTime + 0.06; evCursor = lowerBoundEvent(filmTime);
+    updateContinuousLive(liveEnv, filmTime, playing ? 1 : 0);
+    liveEnv.master.gain.setTargetAtTime(audioMuted ? 0 : (playing ? 0.85 : 0), AC.currentTime, 0.08);
+    if (AC.state === 'suspended') AC.resume();
+  }
+  function reanchorAudio(t) {
+    if (!liveEnv || !AC) return;
+    const now = AC.currentTime;
+    anchorFilm = t; anchorAC = now + 0.05; evCursor = lowerBoundEvent(t);
+    updateContinuousLive(liveEnv, t, playing ? 1 : 0);
+    liveEnv.master.gain.setTargetAtTime(audioMuted || !playing ? 0 : 0.85, now, 0.05);
+  }
+  function audioSchedulerTick() {
+    if (!liveEnv || !AC || AC.state !== 'running') return;
+    updateContinuousLive(liveEnv, filmTime, playing ? 1 : 0);
+    liveEnv.master.gain.setTargetAtTime(audioMuted || !playing ? 0 : 0.85, AC.currentTime, 0.08);
+    if (!playing || audioMuted) return;
+    const now = AC.currentTime, audioFilmNow = anchorFilm + (now - anchorAC);
+    while (evCursor < EVENTS.length && EVENTS[evCursor].t < audioFilmNow + 0.2) {
+      const e = EVENTS[evCursor++];
+      if (e.t < audioFilmNow - 0.06) continue;
+      scheduleOne(liveEnv, e, Math.max(now + 0.005, anchorAC + (e.t - anchorFilm)));
+    }
+  }
+
+  function startPlayback(fromSeconds) {
+    manualMode = false; introOverlay = false;
+    filmTime = fromSeconds === undefined ? filmTime : clamp(fromSeconds, 0, DURATION);
+    playing = true; lastPerf = performance.now();
+    if (liveEnv && AC) {
+      reanchorAudio(filmTime);
+      liveEnv.master.gain.setTargetAtTime(audioMuted ? 0 : 0.85, AC.currentTime, 0.06);
+      if (AC.state === 'suspended') AC.resume();
+    }
+  }
+
+  function drawIntroPrompt(tSec) {
+    introSuppressSub = true; renderFrame(3.6 + 1.2 * Math.sin(tSec * 0.35)); introSuppressSub = false;
+    sctx.setTransform(1, 0, 0, 1, 0, 0); sctx.globalCompositeOperation = 'source-over';
+    sctx.textAlign = 'center'; sctx.textBaseline = 'middle';
+    sctx.font = 'italic 36px Georgia, "Times New Roman", serif';
+    sctx.globalAlpha = 0.35; sctx.fillStyle = '#d88a2a'; sctx.fillText('The Word was God / LLM', 960, 934);
+    sctx.globalAlpha = 0.96; sctx.fillStyle = '#fff4e2'; sctx.fillText('The Word was God / LLM', 960, 932);
+    sctx.font = 'italic 28px Georgia, "Times New Roman", serif';
+    sctx.globalAlpha = 0.75 + 0.25 * Math.sin(tSec * 2.2); sctx.fillStyle = '#ffffff';
+    sctx.fillText('Click to begin', 960, 982);
+    sctx.globalAlpha = 1;
+    vctx.setTransform(1, 0, 0, 1, 0, 0); vctx.globalAlpha = 1; vctx.drawImage(scene.cv, 0, 0);
+  }
+
+  window.seekTo = function (seconds) {
+    manualMode = true; introOverlay = false; playing = false;
+    filmTime = clamp(Number(seconds) || 0, 0, DURATION);
+    lastPerf = performance.now();
+    if (liveEnv && AC) reanchorAudio(filmTime);
+    renderFrame(filmTime);
+    return true;
+  };
+  window.play = function (fromSeconds) {
+    manualMode = false; ensureLiveAudio();
+    startPlayback(fromSeconds === undefined ? (filmTime >= DURATION ? 0 : filmTime) : fromSeconds);
+  };
+  window.pause = function () {
+    if (manualMode) return;
+    playing = false; if (liveEnv && AC) liveEnv.master.gain.setTargetAtTime(0, AC.currentTime, 0.06);
+  };
+  window.setMuted = function (m) {
+    audioMuted = !!m;
+    if (liveEnv && AC) liveEnv.master.gain.setTargetAtTime(audioMuted || !playing ? 0 : 0.85, AC.currentTime, 0.05);
+    return audioMuted;
+  };
+  window.startAudio = function () { ensureLiveAudio(); return !!(liveEnv && AC); };
+  window.filmTime = function () { return filmTime; };
+  window.isPlaying = function () { return playing; };
+  window.audioState = function () { return AC ? AC.state : 'none'; };
+
+  function canvasPoint(e) {
+    const r = viewCanvas.getBoundingClientRect(), w = r.width || W, h = r.height || H;
+    return { x: (e.clientX - r.left) * (W / w), y: (e.clientY - r.top) * (H / h) };
+  }
+  viewCanvas.addEventListener('pointermove', function (e) {
+    const p = canvasPoint(e);
+    hudUI.cx = p.x; hudUI.cy = p.y; hudUI.stirX = p.x; hudUI.stirY = p.y; hudUI.lastMove = performance.now();
+    if (hudUI.dragScrub && !manualMode && !introOverlay) liveSeek(scrubXToTime(p.x), false);
+    const hit = (!manualMode && !introOverlay) ? hudHitKind(p.x, p.y) : '';
+    hudUI.hover = hit;
+    viewCanvas.style.cursor = hit ? 'pointer' : 'default';
+  });
+  viewCanvas.addEventListener('pointerdown', function (e) {
+    const p = canvasPoint(e);
+    hudUI.cx = p.x; hudUI.cy = p.y; hudUI.stirX = p.x; hudUI.stirY = p.y; hudUI.lastMove = performance.now();
+    if (introOverlay || manualMode) { ensureLiveAudio(); manualMode = false; introOverlay = false; startPlayback(0); return; }
+    ensureLiveAudio();
+    const hit = hudHitKind(p.x, p.y);
+    if (hit === 'toggle') { if (playing) window.pause(); else startPlayback(filmTime >= DURATION - 0.02 ? 0 : filmTime); return; }
+    if (hit && hit.indexOf('ch') === 0) { const k = parseInt(hit.slice(2), 10) || 0; liveSeek(k * 8 + 0.2, true); return; }
+    if (hit === 'scrub') { hudUI.dragScrub = true; liveSeek(scrubXToTime(p.x), false); return; }
+    if (hit === 'mute') { window.setMuted(!audioMuted); return; }
+    if (hit === 'fs') { toggleFullscreen(); return; }
+    if (playing) window.pause();
+    else startPlayback(filmTime >= DURATION ? 0 : filmTime);
+  });
+  window.addEventListener('pointerup', function () { hudUI.dragScrub = false; });
+  viewCanvas.addEventListener('dblclick', function (e) { e.preventDefault(); toggleFullscreen(); });
+  viewCanvas.addEventListener('wheel', function (e) {
+    if (introOverlay) return;
+    e.preventDefault();
+    hudUI.lastMove = performance.now();
+    if (manualMode) { manualMode = false; playing = false; }
+    liveSeek(filmTime + e.deltaY * 0.008, false);
+  }, { passive: false });
+
+  window.addEventListener('keydown', function (e) {
+    if (e.code === 'Space') {
+      e.preventDefault();
+      if (introOverlay || manualMode) window.play(0); else if (playing) window.pause(); else window.play(filmTime >= DURATION ? 0 : filmTime);
+      hudUI.lastMove = performance.now();
+    } else if (e.code === 'KeyM') { window.setMuted(!audioMuted); ensureLiveAudio(); hudUI.lastMove = performance.now(); }
+    else if (e.code === 'ArrowRight') { e.preventDefault(); hudUI.lastMove = performance.now(); liveSeek(filmTime + 5, false); }
+    else if (e.code === 'ArrowLeft') { e.preventDefault(); hudUI.lastMove = performance.now(); liveSeek(filmTime - 5, false); }
+    else if (e.code === 'Home') { e.preventDefault(); liveSeek(0, true); }
+    else if (e.code === 'KeyH') { hudUI.hidden = !hudUI.hidden; hudUI.lastMove = performance.now(); }
+    else if (e.code === 'KeyF') { toggleFullscreen(); }
+    else if (e.code.indexOf('Digit') === 0) {
+      const k = parseInt(e.code.slice(5), 10);
+      if (k >= 1 && k <= 8) { hudUI.lastMove = performance.now(); liveSeek((k - 1) * 8 + 0.25, true); }
+    }
+  });
+
+  function fitStage() {
+    const vw = window.innerWidth || W, vh = window.innerHeight || H;
+    let cw = vw, ch = vw * (9 / 16);
+    if (ch > vh) { ch = vh; cw = vh * (16 / 9); }
+    viewCanvas.style.width = cw + 'px'; viewCanvas.style.height = ch + 'px';
+  }
+  window.addEventListener('resize', fitStage); fitStage();
+
+  const qs = new URLSearchParams(window.location.search);
+  if (qs.get('muted') === '1' || qs.get('mute') === '1') audioMuted = true;
+  if (qs.get('render') === '1' || qs.get('t') !== null) {
+    manualMode = true; introOverlay = false; playing = false;
+    filmTime = qs.get('t') !== null ? parseFloat(qs.get('t')) || 0 : 0;
+    renderFrame(filmTime);
+  } else {
+    renderFrame(0); drawIntroPrompt(0);
+  }
+
+  setInterval(audioSchedulerTick, 25);
+  function loop(now) {
+    if (manualMode) lastPerf = now;
+    else if (playing) {
+      if (liveEnv && AC && AC.state === 'running' && !audioMuted) {
+        filmTime = anchorFilm + (AC.currentTime - anchorAC);
+      } else {
+        filmTime += Math.min(0.25, (now - lastPerf) / 1000);
+      }
+      lastPerf = now;
+      if (filmTime >= DURATION) { filmTime = DURATION; playing = false; }
+      renderFrame(filmTime);
+    } else if (introOverlay) {
+      introClock += Math.min(0.05, (now - lastPerf) / 1000); lastPerf = now;
+      drawIntroPrompt(introClock);
+    } else { lastPerf = now; if (!manualMode && !introOverlay) renderFrame(filmTime); }
+    requestAnimationFrame(loop);
+  }
+  requestAnimationFrame(loop);
+  window.ready = true;
+})();
+</script>
+</body>
+</html>
