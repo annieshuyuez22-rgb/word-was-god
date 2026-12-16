@@ -4,6 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>The Word Was God / LLM</title>
+<link rel="icon" href="data:,">
 <style>
   html, body { margin: 0; padding: 0; width: 100%; height: 100%; background: #030203; overflow: hidden; }
   body { display: flex; align-items: center; justify-content: center; }
@@ -2197,7 +2198,7 @@
     const a = hudUI.fade;
     function txt(str, x, y, font, col, align) {
       sctx.font = font; sctx.textAlign = align || 'center';
-      sctx.globalAlpha = a * 0.72; sctx.fillStyle = '#050208'; sctx.fillText(str, x, y + 2);
+      sctx.globalAlpha = a * 0.88; sctx.fillStyle = '#050208'; sctx.fillText(str, x, y + 2);
       sctx.globalAlpha = a; sctx.fillStyle = col; sctx.fillText(str, x, y);
     }
     const lblPlay = t >= DURATION - 0.03 ? 'play again' : (playing ? 'pause' : 'play');
